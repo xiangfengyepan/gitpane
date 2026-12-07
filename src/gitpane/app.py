@@ -393,13 +393,13 @@ class GitpaneApp(App[None]):
         left = _lanes(self.graph_line[c.hash])
         left.append(" ")
         left.append("▾" if c.hash in self.expanded else "▸", style=Style(color=theme.GRAY))
-        left.append(" ")
-        left.append(c.subject)
         colours = {"head": theme.CYAN, "local": theme.GREEN, "remote": theme.RED, "tag": theme.YELLOW}
-        for ref in c.refs:
+        for ref in c.refs:  # badges before the subject so a narrow panel never hides them
             label = ref.name if ref.kind != "head" or ref.name == "HEAD" else f"HEAD → {ref.name}"
             left.append(" ")
             left.append(f"[{label}]", style=Style(color=colours[ref.kind]))
+        left.append(" ")
+        left.append(c.subject)
         return Item(f"c:{c.hash}", left, Text(c.date, style=Style(color=theme.GRAY)), ("commit", c))
 
     def rebuild_graph(self) -> None:

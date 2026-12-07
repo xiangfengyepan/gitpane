@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -139,7 +140,7 @@ def run_in_terminal(repo: Path, action: Action) -> tuple[int, str]:
     Output is echoed and its last non-empty line returned.
     """
     term = sys.__stdout__
-    print(f"$ git {' '.join(action.args)}", file=term, flush=True)
+    print(f"$ {shlex.join(['git', *action.args])}", file=term, flush=True)
     proc = subprocess.Popen(
         ["git", "-C", str(repo), *action.args],
         stdout=subprocess.PIPE,

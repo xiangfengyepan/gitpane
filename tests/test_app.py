@@ -269,6 +269,7 @@ async def test_graph_badges_expand_tree_copy(repos):
         assert any("[HEAD → main]" in r and "[v1]" in r for r in rows)
         assert any("[feature]" in r for r in rows)
         assert app.view.mode == "text" and app.view.text_lines[0].startswith("commit ")
+        assert rows[0].index("[HEAD → main]") < rows[0].index("readme")
         await pilot.press("enter")
         await settle(pilot, app)
         assert any(i.startswith("f:") and i.endswith("README.md") for i in ids(app, "graph"))
@@ -402,3 +403,17 @@ async def test_quit_q_not_in_dialog(repos):
         await pilot.press("q")
         await pilot.pause()
     assert not app.is_running
+
+
+async def test_commit_message_wraps(make_repo):
+    repo = make_repo("wrap")
+    sh(repo, "commit", "-q", "--allow-empty", "-m", "subject", "-m", "word " * 80)
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("3")
+        await settle(pilot, app)
+        width = app.view.scrollable_content_region.width
+        assert app.view.mode == "text"
+        assert all(len(line) <= width - 2 for line in app.view.text_lines)
+        assert sum("word" in line for line in app.view.text_lines) > 1

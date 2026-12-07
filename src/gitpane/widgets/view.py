@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import textwrap
 from typing import Any, Literal
 
 from rich.style import Style
@@ -51,6 +52,7 @@ class DiffView(ScrollView, can_focus=True):
         self.mode: Literal["empty", "text", "diff"] = "empty"
         self.empty_text = ""
         self.text_lines: list[str] = []
+        self.raw_text = ""
         self.note: str | None = None
         self.title = ""
         self._side: list[Row] = []
@@ -72,8 +74,17 @@ class DiffView(ScrollView, can_focus=True):
 
     def show_text(self, title: str, text: str) -> None:
         self.mode, self.title, self.note = "text", title, None
-        self.text_lines = text.split("\n")
+        self.raw_text = text
+        self._wrap()
         self._reset(len(self.text_lines))
+
+    def _wrap(self) -> None:
+        width = max(10, self.scrollable_content_region.width - 2)
+        lines: list[str] = []
+        for line in self.raw_text.split("\n"):
+            indent = len(line) - len(line.lstrip(" "))
+            lines += textwrap.wrap(line, width, subsequent_indent=" " * indent, break_long_words=True) or [""]
+        self.text_lines = lines
 
     def show_diff(self, title: str, loaded: Loaded) -> None:
         self._ensure_layout()
@@ -151,6 +162,8 @@ class DiffView(ScrollView, can_focus=True):
         self.post_message(self.Back())
 
     def on_resize(self) -> None:
+        if self.mode == "text":
+            self._wrap()
         self.virtual_size = Size(self.size.width, max(self._height(), 1))
 
     # ---- drawing ----------------------------------------------------------
