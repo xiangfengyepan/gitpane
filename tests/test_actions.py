@@ -1,0 +1,162 @@
+from pathlib import Path
+
+import pytest
+from conftest import commit, sh, write
+
+from gitpane import actions as A
+from gitpane.gitcli import GitError
+from gitpane.reads import read_branches, read_status
+
+
+def change(repo, path):
+    return next(c for c in read_status(repo).changes if c.path == path)
+
+
+def test_stage_and_unstage(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"a": "2\n"})
+    A.run_quiet(repo, A.stage([change(repo, "a")]))
+    assert change(repo, "a").staged == "M"
+    A.run_quiet(repo, A.unstage([change(repo, "a")], unborn=False))
+    c = change(repo, "a")
+    assert c.staged is None and c.unstaged == "M"
+
+
+def test_unstage_unborn(make_repo):
+    repo = make_repo()
+    write(repo, {"n": "1\n"})
+    sh(repo, "add", "n")
+    A.run_quiet(repo, A.unstage([change(repo, "n")], unborn=True))
+    assert change(repo, "n").unstaged == "U"
+
+
+def test_discard_unstaged_keeps_staged(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"a": "2\n"})
+    sh(repo, "add", "a")
+    write(repo, {"a": "3\n"})
+    A.run_quiet(repo, A.discard(change(repo, "a"), staged_entry=False))
+    assert (repo / "a").read_text() == "2\n"
+    assert change(repo, "a").staged == "M"
+
+
+def test_discard_staged_entry_restores_head(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"a": "2\n"})
+    sh(repo, "add", "a")
+    write(repo, {"a": "3\n"})
+    A.run_quiet(repo, A.discard(change(repo, "a"), staged_entry=True))
+    assert (repo / "a").read_text() == "1\n" and read_status(repo).changes == []
+
+
+def test_discard_untracked_deletes(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"u x.txt": "u\n"})
+    A.run_quiet(repo, A.discard(change(repo, "u x.txt"), staged_entry=False))
+    assert not (repo / "u x.txt").exists()
+
+
+def test_discard_staged_new_file_deletes(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"n": "1\n"})
+    sh(repo, "add", "n")
+    A.run_quiet(repo, A.discard(change(repo, "n"), staged_entry=True))
+    assert not (repo / "n").exists() and read_status(repo).changes == []
+
+
+def test_discard_staged_rename(make_repo):
+    repo = make_repo()
+    commit(repo, {"old": "1\n"})
+    sh(repo, "mv", "old", "new")
+    A.run_quiet(repo, A.discard(change(repo, "new"), staged_entry=True))
+    assert (repo / "old").exists() and not (repo / "new").exists()
+    assert read_status(repo).changes == []
+
+
+def test_discard_all_removes_untracked(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"a": "2\n", "d/u": "u\n", "s": "s\n"})
+    sh(repo, "add", "s")
+    A.run_quiet(repo, A.discard_all(unborn=False))
+    assert read_status(repo).changes == [] and not (repo / "d").exists()
+
+
+def test_discard_all_unborn(make_repo):
+    repo = make_repo()
+    write(repo, {"a": "1\n", "b": "2\n"})
+    sh(repo, "add", "a")
+    A.run_quiet(repo, A.discard_all(unborn=True))
+    assert read_status(repo).changes == []
+
+
+def test_stash_all_includes_untracked(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"a": "2\n", "u": "u\n"})
+    A.run_quiet(repo, A.stash_all())
+    assert read_status(repo).changes == []
+    A.run_quiet(repo, A.pop("stash@{0}"))
+    assert (repo / "u").exists() and (repo / "a").read_text() == "2\n"
+
+
+def test_switch_remote_creates_tracking(make_repo, tmp_path: Path):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    sh(repo, "branch", "feat")
+    bare = tmp_path / "r.git"
+    sh(tmp_path, "init", "-q", "--bare", str(bare))
+    sh(repo, "remote", "add", "origin", str(bare))
+    sh(repo, "push", "-q", "origin", "feat")
+    sh(repo, "branch", "-D", "feat")
+    rb = next(b for b in read_branches(repo) if b.name == "origin/feat")
+    A.run_quiet(repo, A.switch(rb, locals={"main"}))
+    st = read_status(repo)
+    assert st.branch == "feat" and st.upstream == "origin/feat"
+
+
+def test_delete_current_refused(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    main = read_branches(repo)[0]
+    with pytest.raises(A.Refused):
+        A.delete_branch(main, current="main")
+
+
+def test_sync_detached_refused(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    sh(repo, "checkout", "-q", "--detach")
+    with pytest.raises(A.Refused, match="detached"):
+        A.sync(read_status(repo))
+
+
+def test_run_quiet_stops_on_error(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    sh(repo, "switch", "-q", "-c", "other")
+    commit(repo, {"a": "2\n"})
+    sh(repo, "switch", "-q", "main")
+    write(repo, {"a": "local\n"})
+    with pytest.raises(GitError) as e:
+        A.run_quiet(repo, [A.Action(["switch", "other"]), A.Action(["branch", "never"])])
+    assert e.value.message
+    assert "never" not in sh(repo, "branch")
+
+
+def test_revert_merge_uses_mainline():
+    assert A.revert("abc", merge=True)[0].args == ["revert", "--no-edit", "-m", "1", "abc"]
+
+
+def test_run_in_terminal_returns_last_line(make_repo, capfd):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"a": "2\n"})
+    sh(repo, "add", "a")
+    code, last = A.run_in_terminal(repo, A.commit("x")[0])
+    assert code == 0 and "1 file changed" in last
