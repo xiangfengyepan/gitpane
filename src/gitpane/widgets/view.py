@@ -119,7 +119,7 @@ class DiffView(ScrollView, can_focus=True):
 
     def _reset(self, height: int) -> None:
         self.x = 0
-        self.virtual_size = Size(self.size.width, max(height, 1))
+        self.virtual_size = Size(0, max(height, 1))
         self.scroll_to(y=0, animate=False, immediate=True)
         self.refresh()
         self.post_message(self.Moved())
@@ -184,7 +184,7 @@ class DiffView(ScrollView, can_focus=True):
     def on_resize(self) -> None:
         if self.mode == "text":
             self._wrap()
-        self.virtual_size = Size(self.size.width, max(self._height(), 1))
+        self.virtual_size = Size(0, max(self._height(), 1))
 
     # ---- drawing ----------------------------------------------------------
     def _strip(self, text: Text, width: int) -> Strip:

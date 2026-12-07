@@ -1,68 +1,58 @@
-# gitpane
+<h1 align="center">gitpane</h1>
 
-A terminal git app laid out like VS Code's Source Control view: pick a repository, see what
-changed, stage and commit, and read the history as a graph. The diff view is read-only; gitpane
-only changes files through git commands, and every command that changes or throws away work
-asks first.
+<p align="center">
+  <b>VS Code's Source Control view, in your terminal.</b><br>
+  Pick a repository, see what changed, stage and commit, and read the history as a graph.
+</p>
 
-```
-╭─ [1]─Status ─ Branches ─ Stash ─╮╭─ [4]─Side by side ─ Inline ─ src/app.py ─────╮
-│ ✓ alpha → main        2 changed ││   1 print('hello')   │   1 print('hello')     │
-╰─────────────────────────────────╯│   2 x = 1            │   2 x = 10             │
-╭─ [2]─Changes ───────────────────╮│                                               │
-│ Staged Changes                1 ││                                               │
-│ app.py src                    M ││                                               │
-╰─────────────────────────────────╯│                                               │
-╭─ [3]─Graph ─ list ──────────────╮│                                               │
-│ ●─╮ ▸ [HEAD → main] Merge …     ││                                               │
-╰─────────────────────────────────╯╰───────────────────────────────────────────────╯
-```
+<p align="center">
+  <img src="assets/demo.svg" alt="gitpane: four panels — repositories, changes, graph and a side-by-side diff — being used to stage, commit and browse history" width="100%">
+</p>
+
+- **Every repository at once:** open it in a folder and it lists all the repositories below it,
+  with what changed in each.
+- **Diffs side by side or inline,** jumping from change to change.
+- **The history as a graph,** with branches, tags and the files of each commit.
+- **Safe by design:** the diff view is read-only, gitpane only changes files through git
+  commands, and anything that changes or throws away work asks first.
+
+## Requirements
+
+| Need | Version | Check it | Why |
+|---|---|---|---|
+| [uv](https://docs.astral.sh/uv/getting-started/installation/) | any recent | `uv --version` | installs gitpane in its own environment, and fetches Python 3.11+ if you don't have it |
+| [git](https://git-scm.com/downloads) | 2.23 or newer | `git --version` | gitpane runs your own `git` (it uses `git switch` / `git restore`) |
 
 ## Install
 
-Needs Python 3.11+, [uv](https://docs.astral.sh/uv/) and git.
-
 ```sh
-uv tool install .          # from a checkout
-gitpane                    # in a repo, or in a folder that holds repos
+uv tool install git+ssh://git@github.com/xiangfengyepan/gitpane.git
 ```
 
-## Which repos are listed
+To try it without installing anything:
 
-There is no config file. gitpane lists the repo that contains the current directory (if any) and
-every repo up to two folders below it, skipping hidden folders and `node_modules`, `.venv`,
-`venv`, `__pycache__`, `target`, `dist`, `build`.
+```sh
+uvx --from git+ssh://git@github.com/xiangfengyepan/gitpane.git gitpane
+```
 
-## Keys
+Update and uninstall:
 
-Everywhere: `1`–`4` focus a panel (or click it), `q` quits (`ctrl+c` anywhere).
+```sh
+uv tool upgrade gitpane
+uv tool uninstall gitpane
+```
 
-| Panel | Keys |
-|---|---|
-| [1] Status | `↑` `↓` choose repo · `←` `→` tabs · `Y` sync (pull, then push) · `f` fetch |
-| [1] Branches | `enter` switch (a remote branch gets a local tracking branch) · `n` new branch · `d` delete |
-| [1] Stash | `p` pop · `d` drop (the selected stash's files show in [2]) |
-| [2] Changes | `space` stage / unstage (file or whole group) · `c` commit · `s` stash all (`-u`) · `d` discard · `D` discard all |
-| [3] Graph | `enter` expand / fold · `s` check out commit · `r` revert · `c` copy hash · `t` tree / list |
-| [4] View | `v` side by side / inline · `↑` `↓` `j` `k` `pgup` `pgdn` `g` `G` scroll · `]` `[` next / previous change · `←` `→` pan · `esc` back |
+## Usage
 
-Dialogs: `enter` confirms, `esc` cancels.
+```sh
+gitpane            # in a repository, or in a folder that holds repositories
+```
 
-Mouse: click a panel, row or tab; the wheel scrolls; clicking a commit expands it. Drag the
-border between the left column and [4] to change the width, or the borders between [1], [2] and
-[3] to change their heights (a border turns blue when it can be dragged). Double-click a border
-to go back to the default sizes.
-
-## Git that asks for something
-
-Fetch, pull, push, sync, deleting a remote branch, commit and revert run with gitpane stepped
-aside: your normal terminal shows while git runs, so SSH passphrases, HTTPS logins, GPG pinentry
-and hooks that ask questions work as in a shell. gitpane comes back when git finishes and shows
-git's last line.
+`1`–`4` focus a panel and `q` or `Ctrl + C` quits; the bottom line always shows the keys of the focused panel.
 
 ## Development
 
 ```sh
-uv sync
-uv run pytest
+uv sync          # create .venv with the dev tools
+uv run pytest    # the test suite (about 25 s)
 ```

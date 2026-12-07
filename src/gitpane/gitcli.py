@@ -25,10 +25,16 @@ def _env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+# Per-file detail lines git prints after a commit summary; not worth showing as the result.
+DETAIL_PREFIXES = ("create mode ", "delete mode ", "mode change ", "rename ", "copy ", "rewrite ")
+
+
 def last_line(text: str) -> str:
+    """git's last meaningful output line (skips per-file `create mode …` style details)."""
     for line in reversed(text.splitlines()):
-        if line.strip():
-            return line.strip()
+        line = line.strip()
+        if line and not line.startswith(DETAIL_PREFIXES):
+            return line
     return ""
 
 

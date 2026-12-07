@@ -522,3 +522,23 @@ async def test_border_click_is_not_a_tab_click(repos):
         assert app.edge_at(app.query_one("#repo"), 15, 0) is None  # title row of [1]: tabs, not a border
         assert app.edge_at(app.query_one("#changes"), 15, 0) == "h1"
         assert app.edge_at(app.query_one("#view"), 0, 10) == "v"
+
+
+async def test_arrows_switch_tabs_when_branch_list_scrolls(repos):
+    a, _ = repos
+    for i in range(30):
+        sh(a, "branch", f"topic-{i:02}")
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("1")
+        await pilot.pause()
+        await pilot.press("right")
+        await settle(pilot, app)
+        assert app.tab == "Branches" and len(app.rows("repo").items) > 30
+        await pilot.press("right")
+        await settle(pilot, app)
+        assert app.tab == "Stash"
+        await pilot.press("left")
+        await settle(pilot, app)
+        assert app.tab == "Branches"

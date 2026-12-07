@@ -198,7 +198,10 @@ def _exists(repo: Path, rev: str) -> bool:
 
 def read_stash_files(repo: Path, ref: str) -> list[FileEntry]:
     files = _name_status(git(repo, "diff", "--name-status", "-z", "-M", f"{ref}^1", ref))
-    if _exists(repo, f"{ref}^3"):
+    # A stash made with -u has a third parent holding the untracked files. Count parents
+    # rather than resolving `ref^3`, which git can resolve even when there is no third parent.
+    parents = git(repo, "rev-list", "--parents", "-n", "1", ref).split()[1:]
+    if len(parents) >= 3:
         out = git(repo, "ls-tree", "-r", "-z", "--name-only", f"{ref}^3")
         files += [FileEntry(p, None, "A", True) for p in out.split("\0") if p]
     return sorted(files, key=lambda f: f.path)

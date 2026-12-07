@@ -207,3 +207,12 @@ def test_error_line_prefers_error_over_hint_and_aborting(make_repo):
     with pytest.raises(GitError) as e:
         A.run_quiet(repo, A.delete_branch(read_branches(repo)[1], current="main"))
     assert "not fully merged" in e.value.message
+
+
+def test_commit_result_line_skips_create_mode(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    write(repo, {"b": "new\n"})
+    sh(repo, "add", "b")
+    code, last = A.run_in_terminal(repo, A.commit("add b")[0])
+    assert code == 0 and "1 file changed" in last and "create mode" not in last

@@ -132,3 +132,12 @@ def test_upstream_gone(make_repo, tmp_path: Path):
     assert not read_status(repo).upstream_gone
     sh(repo, "update-ref", "-d", "refs/remotes/origin/gone")
     assert read_status(repo).upstream_gone
+
+
+def test_stash_files_without_untracked(make_repo):
+    repo = make_repo()
+    commit(repo, {"x": "0\n"})
+    commit(repo, {"a": "1\n"})
+    write(repo, {"a": "2\n"})
+    sh(repo, "stash", "push", "-q", "-m", "plain")
+    assert [(f.path, f.code) for f in read_stash_files(repo, "stash@{0}")] == [("a", "M")]

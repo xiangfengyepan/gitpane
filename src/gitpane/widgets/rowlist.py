@@ -81,7 +81,7 @@ class RowList(ScrollView, can_focus=True):
             idx = min(self.cursor, len(items) - 1)
         self.cursor = max(0, idx)
         self._skip_unselectable(1)
-        self.virtual_size = Size(self.size.width, len(items))
+        self.virtual_size = Size(0, len(items))
         self._scroll_into_view()
         self.refresh()
         new = self.current
@@ -149,7 +149,7 @@ class RowList(ScrollView, can_focus=True):
         self.post_message(self.Scrolled(self))
 
     def on_resize(self, event: events.Resize) -> None:
-        self.virtual_size = Size(self.size.width, len(self.items))
+        self.virtual_size = Size(0, len(self.items))
 
     def on_focus(self) -> None:
         self.refresh()
