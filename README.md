@@ -48,6 +48,11 @@ Everywhere: `1`–`4` focus a panel (or click it), `q` quits (`ctrl+c` anywhere)
 
 Dialogs: `enter` confirms, `esc` cancels.
 
+Mouse: click a panel, row or tab; the wheel scrolls; clicking a commit expands it. Drag the
+border between the left column and [4] to change the width, or the borders between [1], [2] and
+[3] to change their heights (a border turns blue when it can be dragged). Double-click a border
+to go back to the default sizes.
+
 ## Git that asks for something
 
 Fetch, pull, push, sync, deleting a remote branch, commit and revert run with gitpane stepped

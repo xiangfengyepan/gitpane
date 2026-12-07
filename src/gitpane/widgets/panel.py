@@ -25,6 +25,8 @@ class Panel(Vertical):
         self._spans: list[tuple[int, int, str]] = []
         self.plain_title = ""
         self._title_args: tuple[list[str], str | None, str] = ([], None, "")
+        self._drag: str | None = None  # the border being dragged, see GitpaneApp.edge_at
+        self._dragged = False
 
     def set_title(self, tabs: list[str], current: str | None = None, extra: str = "") -> None:
         self._title_args = (tabs, current, extra)
@@ -54,7 +56,40 @@ class Panel(Vertical):
     def on_descendant_blur(self) -> None:
         self.call_after_refresh(lambda: self.set_title(*self._title_args))
 
+    # ---- resizing by dragging a border -----------------------------------------
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        edge = self.app.edge_at(self, event.x, event.y)  # type: ignore[attr-defined]
+        if edge is None or event.button != 1:
+            return
+        self._drag = edge
+        self.capture_mouse()
+        self.app.resize_begin(edge)  # type: ignore[attr-defined]
+        event.stop()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self._drag:
+            self.app.resize_to(self._drag, event.screen_x, event.screen_y)  # type: ignore[attr-defined]
+        else:
+            self.app.hover_edge(self.app.edge_at(self, event.x, event.y))  # type: ignore[attr-defined]
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self._drag:
+            self.release_mouse()
+            self._drag = None
+            self._dragged = True
+            self.app.resize_end()  # type: ignore[attr-defined]
+            event.stop()
+
+    def on_leave(self, event: events.Leave) -> None:
+        if not self._drag:
+            self.app.hover_edge(None)  # type: ignore[attr-defined]
+
     def on_click(self, event: events.Click) -> None:
+        if self._dragged:  # the click that ends a drag is not a tab click
+            self._dragged = False
+            if event.chain >= 2 and self.app.edge_at(self, event.x, event.y):  # type: ignore[attr-defined]
+                self.app.reset_sizes()  # type: ignore[attr-defined]
+            return
         if event.y != 0:
             return
         x = event.x - TITLE_X

@@ -42,6 +42,10 @@ from .widgets.rowlist import Item, RowList
 from .widgets.view import DiffView, prepare
 
 PAGE = 200
+MIN_WIDTH = 24  # narrowest the left column or [4] may be dragged
+MIN_HEIGHT = 3  # a panel keeps its two borders and one row
+DEFAULT_SIZES = {"left": "36fr", "view": "64fr", "repo": "1.25fr", "changes": "2.1fr", "graph": "2.4fr"}
+EDGE_PANELS = {"v": ("repo", "changes", "graph", "view"), "h1": ("repo", "changes"), "h2": ("changes", "graph")}
 LOAD_MORE_MARGIN = 20
 TABS = ["Status", "Branches", "Stash"]
 LAYOUT_TABS = {"side": "Side by side", "inline": "Inline"}
@@ -151,6 +155,7 @@ class GitpaneApp(App[None]):
         self.keys_text = ""
         self.message_text = ""
         self.view_gen = 0  # bumped whenever [4] is asked to show something new
+        self._start: dict[str, int] = {}
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -541,6 +546,74 @@ class GitpaneApp(App[None]):
             self.rows("repo").focus()
         elif event.panel.id == "view":
             self.view.set_layout("side" if event.tab == LAYOUT_TABS["side"] else "inline")
+
+    # --------------------------------------------------------------- resizing
+    def edge_at(self, panel: Panel, x: int, y: int) -> str | None:
+        """Which draggable border (x, y) inside `panel` sits on: "v" between the left column
+        and [4], "h1" between [1] and [2], "h2" between [2] and [3]; None elsewhere."""
+        w, h = panel.outer_size
+        pid = panel.id
+        if (pid in ("repo", "changes", "graph") and x == w - 1) or (pid == "view" and x == 0):
+            return "v"
+        if (pid == "repo" and y == h - 1) or (pid == "changes" and y == 0):
+            return "h1"
+        if (pid == "changes" and y == h - 1) or (pid == "graph" and y == 0):
+            return "h2"
+        return None
+
+    def hover_edge(self, edge: str | None) -> None:
+        lit = set(EDGE_PANELS.get(edge, ())) if edge else set()
+        for pid in ("repo", "changes", "graph", "view"):
+            self.query_one(f"#{pid}", Panel).set_class(pid in lit, "resizing")
+
+    def resize_begin(self, edge: str) -> None:
+        self._start = {pid: self.query_one(f"#{pid}").outer_size.height for pid in ("repo", "changes")}
+        self.hover_edge(edge)
+
+    def resize_to(self, edge: str, sx: int, sy: int) -> None:
+        if edge == "v":
+            width = max(MIN_WIDTH, min(sx + 1, self.size.width - MIN_WIDTH))
+            self.query_one("#left").styles.width = width
+            self.query_one("#view").styles.width = "1fr"
+            return
+        repo, changes, graph = (self.query_one(f"#{p}") for p in ("repo", "changes", "graph"))
+        left_h = self.query_one("#left").size.height
+        if edge == "h1":  # [2]'s bottom border stays put
+            both = self._start["repo"] + self._start["changes"]
+            repo_h = max(MIN_HEIGHT, min(sy - repo.region.y + 1, both - MIN_HEIGHT))
+            changes_h = both - repo_h
+        else:
+            repo_h = repo.outer_size.height
+            changes_h = max(MIN_HEIGHT, min(sy - changes.region.y + 1, left_h - repo_h - MIN_HEIGHT))
+        repo.styles.height = repo_h
+        changes.styles.height = changes_h
+        graph.styles.height = "1fr"
+
+    def resize_end(self) -> None:
+        self.hover_edge(None)
+
+    def reset_sizes(self) -> None:
+        for wid, size in DEFAULT_SIZES.items():
+            node = self.query_one(f"#{wid}")
+            if wid in ("left", "view"):
+                node.styles.width = size
+            else:
+                node.styles.height = size
+
+    def on_resize(self, event: Any) -> None:
+        """Keep dragged sizes inside a smaller terminal."""
+        if not self.is_mounted:
+            return
+        left = self.query_one("#left")
+        w = left.styles.width
+        if w is not None and w.unit.name == "CELLS" and w.value > self.size.width - MIN_WIDTH:
+            left.styles.width = max(MIN_WIDTH, self.size.width - MIN_WIDTH)
+        repo, changes = self.query_one("#repo"), self.query_one("#changes")
+        rh, ch = repo.styles.height, changes.styles.height
+        if rh is not None and ch is not None and rh.unit.name == "CELLS" and ch.unit.name == "CELLS":
+            room = self.size.height - 1 - MIN_HEIGHT  # bottom line and [3]
+            if rh.value + ch.value > room:
+                self.reset_sizes()
 
     # ------------------------------------------------------------------ view
     def update_view(self) -> None:

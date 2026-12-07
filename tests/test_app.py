@@ -477,3 +477,48 @@ def test_wide_characters_keep_columns():
     row = Row("changed", 1, "中文" * 40, 1, "abc")
     assert view._side_line(row, 60).cell_len == 60
     assert view._inline_line(Row("added", None, None, 1, "中文" * 40), 60).cell_len == 60
+
+
+async def test_drag_borders_to_resize(repos):
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        left = app.query_one("#left")
+        repo, changes, graph = (app.query_one(f"#{p}") for p in ("repo", "changes", "graph"))
+        # vertical border: the right border column of [1]
+        right_x = repo.outer_size.width - 1
+        await pilot.mouse_down("#repo", offset=(right_x, 3))
+        await pilot.hover("#repo", offset=(right_x + 20, 3))
+        await pilot.mouse_up("#repo", offset=(right_x + 20, 3))
+        await pilot.pause()
+        assert left.outer_size.width == right_x + 21
+        # [1]/[2] border: [2]'s bottom stays where it was
+        bottom2 = changes.region.y + changes.outer_size.height
+        h = repo.outer_size.height  # offsets are relative to [1], which grows while dragging
+        await pilot.mouse_down("#repo", offset=(5, h - 1))
+        await pilot.hover("#repo", offset=(5, h + 3))
+        await pilot.mouse_up("#repo", offset=(5, h + 3))
+        await pilot.pause()
+        assert repo.outer_size.height == h + 4
+        assert changes.region.y + changes.outer_size.height == bottom2
+        # [2]/[3] border, then dragging far past the bottom keeps [3] at its minimum
+        y = changes.outer_size.height - 1
+        last = SIZE[1] - 2 - changes.region.y  # the screen's last panel row
+        await pilot.mouse_down("#changes", offset=(5, y))
+        await pilot.hover("#changes", offset=(5, last))
+        await pilot.mouse_up("#changes", offset=(5, last))
+        await pilot.pause()
+        assert graph.outer_size.height == 3
+        # double-click a border resets the layout
+        await pilot.click("#changes", offset=(5, changes.outer_size.height - 1), times=2)
+        await pilot.pause()
+        assert app.query_one("#repo").styles.height.unit.name == "FRACTION"
+
+
+async def test_border_click_is_not_a_tab_click(repos):
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        assert app.edge_at(app.query_one("#repo"), 15, 0) is None  # title row of [1]: tabs, not a border
+        assert app.edge_at(app.query_one("#changes"), 15, 0) == "h1"
+        assert app.edge_at(app.query_one("#view"), 0, 10) == "v"

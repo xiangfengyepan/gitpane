@@ -8,6 +8,7 @@ Screen { background: #1a1b26; color: #c0caf5; layout: vertical; }
     padding: 0;
 }
 .panel:focus-within { border: round #9ece6a; }
+.panel.resizing { border: round #7aa2f7; }
 #repo { height: 1.25fr; }
 #changes { height: 2.1fr; }
 #graph { height: 2.4fr; }
