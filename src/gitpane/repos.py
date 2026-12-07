@@ -22,13 +22,19 @@ def _below(root: Path, depth: int) -> list[Path]:
     if depth <= 0:
         return found
     try:
-        children = sorted(p for p in root.iterdir() if p.is_dir())
-    except OSError:
+        children = sorted(root.iterdir())
+    except OSError:  # unreadable folder (permissions, vanished): skip it
         return found
     for child in children:
         if child.name.startswith(".") or child.name in SKIP:
             continue
-        if (child / ".git").exists():
+        try:
+            if not child.is_dir():
+                continue
+            is_repo = (child / ".git").exists()
+        except OSError:
+            continue
+        if is_repo:
             found.append(child.resolve())
         else:
             found.extend(_below(child, depth - 1))

@@ -33,3 +33,15 @@ def test_discover_repo_first_then_children(tmp_path: Path):
     outer = init(tmp_path / "outer")
     inner = init(outer / "pkg" / "inner")
     assert discover(outer) == [outer.resolve(), inner.resolve()]
+
+
+def test_discover_skips_unreadable_folders(tmp_path: Path):
+    root = tmp_path / "home"
+    a = init(root / "a")
+    locked = root / "drive" / "data"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        assert discover(root) == [a.resolve()]
+    finally:
+        locked.chmod(0o755)
