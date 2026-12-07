@@ -1,0 +1,35 @@
+Screen { background: #1a1b26; color: #c0caf5; layout: vertical; }
+#main { height: 1fr; }
+#left { width: 36fr; }
+.panel {
+    border: round #6b6b78;
+    border-title-color: #6b6b78;
+    background: #1a1b26;
+    padding: 0;
+}
+.panel:focus-within { border: round #9ece6a; }
+#repo { height: 1.25fr; }
+#changes { height: 2.1fr; }
+#graph { height: 2.4fr; }
+#view { width: 64fr; }
+RowList, DiffView { height: 1fr; scrollbar-color: #3b3e55; scrollbar-background: #1a1b26; scrollbar-color-hover: #6b6b78; }
+#bottom { height: 1; background: #1a1b26; }
+#keys { width: 1fr; color: #7aa2f7; padding: 0 1; }
+#message { width: auto; color: #6b6b78; padding: 0 1; }
+#message.error { color: #f07178; }
+
+ConfirmDialog, InputDialog { align: center middle; background: #1a1b26 70%; }
+#dlg {
+    width: 64; height: auto; max-width: 90%;
+    border: round #7aa2f7; background: #1a1b26; padding: 1 2;
+}
+ConfirmDialog.danger #dlg { border: round #f07178; }
+ConfirmDialog.danger #dlg-title { color: #f07178; }
+#dlg-title { text-style: bold; margin-bottom: 1; }
+#dlg-body { color: #c0caf5; margin-bottom: 1; width: 100%; }
+#dlg-input { margin-bottom: 0; border: none; background: #16161e; }
+#dlg-error { color: #f07178; height: 1; }
+#dlg-buttons { height: 1; align: right middle; }
+#dlg-buttons Button { margin-left: 2; background: #1a1b26; color: #c0caf5; }
+#dlg-buttons #ok { background: #283457; }
+#dlg-buttons Button:focus { text-style: bold; color: #9ece6a; }

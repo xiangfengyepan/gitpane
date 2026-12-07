@@ -1,0 +1,861 @@
+"""The gitpane Textual app: four panels and the git state behind them."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from rich.style import Style
+from rich.text import Text
+from textual import work
+from textual.app import App, ComposeResult, SuspendNotSupported
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Static
+from textual.worker import get_current_worker
+
+from . import actions as A
+from . import theme
+from .diff import Source, load
+from .gitcli import GitError
+from .graph import GraphLine, LaneLayout
+from .reads import (
+    Branch,
+    Commit,
+    FileChange,
+    FileEntry,
+    RepoStatus,
+    Stash,
+    read_branches,
+    read_commit_files,
+    read_commit_message,
+    read_log,
+    read_stash_files,
+    read_stashes,
+    read_status,
+)
+from .widgets.dialogs import ConfirmDialog, InputDialog
+from .widgets.panel import Panel
+from .widgets.rowlist import Item, RowList
+from .widgets.view import DiffView
+
+PAGE = 200
+LOAD_MORE_MARGIN = 20
+TABS = ["Status", "Branches", "Stash"]
+LAYOUT_TABS = {"side": "Side by side", "inline": "Inline"}
+
+HINTS = {
+    "Status": "Choose repo: ↑↓ | Tabs: ←→ | Sync: Y | Fetch: f",
+    "Branches": "Switch: enter | New branch: n | Delete: d | Tabs: ←→",
+    "Stash": "Pop: p | Drop: d",
+    "changes": "Stage / unstage: space | Commit: c | Stash: s | Discard: d | Discard all: D",
+    "graph": "Expand: enter | Checkout: s | Revert: r | Copy hash: c | {mode}: t",
+    "view": "Side by side / Inline: v | Scroll: ↑↓ | Next / prev change: ] [ | Back: esc",
+    "modal": "Confirm: enter | Cancel: esc",
+}
+PROMPT_WORDS = ("password", "passphrase", "permission denied", "terminal prompts", "authentication", "could not read")
+
+
+def _split(path: str) -> tuple[str, str]:
+    p = PurePosixPath(path)
+    parent = str(p.parent)
+    return p.name, "" if parent == "." else parent
+
+
+def _letter(code: str | None) -> Text:
+    code = code or "?"
+    return Text(code, style=Style(color=theme.LETTER_COLOURS.get(code, theme.YELLOW)))
+
+
+def _lanes(line: GraphLine) -> Text:
+    t = Text()
+    for ch, lane in zip(line.text, line.lanes):
+        colour = theme.LANE_COLOURS[lane % len(theme.LANE_COLOURS)] if lane >= 0 else theme.GRAY
+        t.append(ch, style=Style(color=colour))
+    return t
+
+
+def _tree_key(path: str) -> list[tuple[bool, str]]:
+    parts = path.split("/")
+    return [(i == len(parts) - 1, part) for i, part in enumerate(parts)]
+
+
+class RepoPanel(Panel):
+    BINDINGS = [
+        Binding("left", "app.tab(-1)", show=False),
+        Binding("right", "app.tab(1)", show=False),
+        Binding("Y", "app.sync", show=False),
+        Binding("f", "app.fetch", show=False),
+        Binding("enter", "app.switch_branch", show=False),
+        Binding("n", "app.new_branch", show=False),
+        Binding("d", "app.repo_delete", show=False),
+        Binding("p", "app.pop", show=False),
+    ]
+
+
+class ChangesPanel(Panel):
+    BINDINGS = [
+        Binding("space", "app.stage_toggle", show=False),
+        Binding("c", "app.commit", show=False),
+        Binding("s", "app.stash", show=False),
+        Binding("d", "app.discard", show=False),
+        Binding("D", "app.discard_all", show=False),
+    ]
+
+
+class GraphPanel(Panel):
+    BINDINGS = [
+        Binding("enter", "app.expand", show=False),
+        Binding("s", "app.checkout_commit", show=False),
+        Binding("r", "app.revert", show=False),
+        Binding("c", "app.copy_hash", show=False),
+        Binding("t", "app.toggle_tree", show=False),
+    ]
+
+
+class GitpaneApp(App[None]):
+    CSS_PATH = "gitpane.tcss"
+    TITLE = "gitpane"
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS = [
+        Binding("1", "focus_panel(1)", show=False),
+        Binding("2", "focus_panel(2)", show=False),
+        Binding("3", "focus_panel(3)", show=False),
+        Binding("4", "focus_panel(4)", show=False),
+        Binding("q", "quit_panel", show=False),
+        Binding("ctrl+c", "quit_now", show=False, priority=True),
+    ]
+
+    def __init__(self, repos: list[Path]) -> None:
+        super().__init__()
+        self.repos = repos
+        self.active: Path = repos[0]
+        self.statuses: dict[Path, RepoStatus | None] = {}
+        self.branches: list[Branch] = []
+        self.stashes: list[Stash] = []
+        self.stash_files: dict[str, list[FileEntry]] = {}
+        self.commits: list[Commit] = []
+        self.graph_more = False
+        self.lanes = LaneLayout()
+        self.graph_line: dict[str, GraphLine] = {}
+        self.graph_after: dict[str, GraphLine] = {}
+        self.expanded: set[str] = set()
+        self.commit_files: dict[str, list[FileEntry]] = {}
+        self.tree_mode = False
+        self.tab = "Status"
+        self.owner = "changes"  # the list [4] follows
+        self.back_to = "changes-list"
+        self.loaded_once = False
+        self.keys_text = ""
+        self.message_text = ""
+
+    # ------------------------------------------------------------------ layout
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="main"):
+            with Vertical(id="left"):
+                with RepoPanel(1, id="repo"):
+                    yield RowList(id="repo-list")
+                with ChangesPanel(2, id="changes"):
+                    yield RowList(id="changes-list")
+                with GraphPanel(3, id="graph"):
+                    yield RowList(id="graph-list")
+            with Panel(4, id="view"):
+                yield DiffView(id="diff")
+        with Horizontal(id="bottom"):
+            yield Static("", id="keys")
+            yield Static("", id="message")
+
+    def on_mount(self) -> None:
+        self.update_titles()
+        self.query_one("#changes-list", RowList).focus()
+        self.reload()
+
+    # ----------------------------------------------------------- small helpers
+    def rows(self, name: str) -> RowList:
+        return self.query_one(f"#{name}-list", RowList)
+
+    @property
+    def view(self) -> DiffView:
+        return self.query_one("#diff", DiffView)
+
+    @property
+    def status(self) -> RepoStatus | None:
+        return self.statuses.get(self.active)
+
+    def name_of(self, repo: Path) -> str:
+        return repo.name or str(repo)
+
+    def say(self, text: str, error: bool = False) -> None:
+        self.message_text = text
+        msg = self.query_one("#message", Static)
+        msg.update(Text(text))
+        msg.set_class(error, "error")
+
+    def update_titles(self) -> None:
+        self.query_one("#repo", Panel).set_title(TABS, self.tab)
+        stash = self.selected_stash() if self.tab == "Stash" else None
+        self.query_one("#changes", Panel).set_title(["Changes"], "Changes", stash.ref if stash else "")
+        self.query_one("#graph", Panel).set_title(["Graph"], "Graph", "tree" if self.tree_mode else "list")
+        view = self.view
+        layout = view.layout_mode or ("side" if self.size.width >= 120 else "inline")
+        self.query_one("#view", Panel).set_title(list(LAYOUT_TABS.values()), LAYOUT_TABS[layout], view.title)
+
+    def update_keys(self) -> None:
+        focused = self.focused
+        fid = focused.id if focused is not None else None
+        if isinstance(self.screen, ModalScreen):
+            hint = HINTS["modal"]
+        elif fid == "repo-list":
+            hint = HINTS[self.tab]
+        elif fid == "changes-list":
+            hint = HINTS["changes"]
+        elif fid == "graph-list":
+            hint = HINTS["graph"].format(mode="List view" if self.tree_mode else "Tree view")
+        elif fid == "diff":
+            hint = HINTS["view"]
+        else:
+            hint = ""
+        self.keys_text = hint
+        self.query_one("#keys", Static).update(Text(hint))
+
+    # ------------------------------------------------------------------ reload
+    @work(thread=True, exclusive=True, group="reload")
+    def reload(self) -> None:
+        worker = get_current_worker()
+        statuses: dict[Path, RepoStatus | None] = {}
+        for repo in self.repos:
+            try:
+                statuses[repo] = read_status(repo)
+            except (GitError, OSError):
+                statuses[repo] = None
+        active = self.active
+        snap: dict[str, Any] = {}
+        try:
+            count = max(PAGE, len(self.commits)) if self.loaded_once else PAGE
+            snap["branches"] = read_branches(active)
+            snap["stashes"] = read_stashes(active)
+            snap["commits"] = read_log(active, 0, count)
+            snap["count"] = count
+        except (GitError, OSError) as e:
+            snap["error"] = getattr(e, "message", str(e))
+        if not worker.is_cancelled:
+            self.call_from_thread(self._apply, active, statuses, snap)
+
+    def _apply(self, active: Path, statuses: dict[Path, RepoStatus | None], snap: dict[str, Any]) -> None:
+        self.statuses = statuses
+        if active == self.active:
+            if "error" in snap:
+                self.say(snap["error"], error=True)
+                self.branches, self.stashes, commits = [], [], []
+                self.graph_more = False
+            else:
+                self.branches = snap["branches"]
+                self.stashes = snap["stashes"]
+                commits = snap["commits"]
+                self.graph_more = len(commits) >= snap["count"]
+            self.stash_files = {}
+            self.commit_files = {k: v for k, v in self.commit_files.items() if k in self.expanded}
+            self._layout_graph(commits)
+            self.loaded_once = True
+        self.rebuild_all()
+
+    def _layout_graph(self, commits: list[Commit]) -> None:
+        self.commits = []
+        self.lanes = LaneLayout()
+        self.graph_line, self.graph_after = {}, {}
+        for c in commits:
+            self._lay_one(c)
+
+    def _lay_one(self, c: Commit) -> None:
+        self.commits.append(c)
+        self.graph_line[c.hash] = self.lanes.next(c.hash, c.parents)
+        self.graph_after[c.hash] = self.lanes.passing()
+
+    def load_more(self) -> None:
+        if not self.graph_more:
+            return
+        try:
+            more = read_log(self.active, len(self.commits), PAGE)
+        except GitError as e:
+            self.say(e.message, error=True)
+            return
+        self.graph_more = len(more) >= PAGE
+        for c in more:
+            self._lay_one(c)
+        self.rebuild_graph()
+
+    # ------------------------------------------------------------- row builders
+    def rebuild_all(self) -> None:
+        self.rebuild_repo()
+        self.rebuild_changes()
+        self.rebuild_graph()
+        self.update_titles()
+        self.update_keys()
+        self.update_view()
+
+    def _sync_mark(self, st: RepoStatus | None) -> Text:
+        if st is None:
+            return Text("!", style=Style(color=theme.RED))
+        if st.upstream is None:
+            return Text("·", style=Style(color=theme.GRAY))
+        if st.ahead or st.behind:
+            parts = ([f"↑{st.ahead}"] if st.ahead else []) + ([f"↓{st.behind}"] if st.behind else [])
+            return Text(" ".join(parts), style=Style(color=theme.YELLOW))
+        return Text("✓", style=Style(color=theme.GREEN))
+
+    def head_label(self, st: RepoStatus | None) -> str:
+        if st is None:
+            return "unreadable"
+        if st.detached:
+            return f"(detached) {st.head}"
+        if st.unborn:
+            return f"{st.branch} (no commits)"
+        return st.branch or "?"
+
+    def rebuild_repo(self) -> None:
+        rl = self.rows("repo")
+        items: list[Item] = []
+        keep: str | None = None
+        empty = ""
+        gray = Style(color=theme.GRAY)
+        if self.tab == "Status":
+            for repo in self.repos:
+                st = self.statuses.get(repo)
+                left = Text.assemble(
+                    self._sync_mark(st), " ", (self.name_of(repo), "bold"), " → ",
+                    (self.head_label(st), Style(color=theme.GREEN)),
+                )
+                n = len(st.changes) if st else 0
+                items.append(Item(str(repo), left, Text(f"{n} changed" if n else "", style=gray), repo))
+            keep = str(self.active)
+        elif self.tab == "Branches":
+            st = self.status
+            for b in self.branches:
+                cur = b.current and st is not None and not st.detached
+                colour = theme.RED if b.remote else theme.GREEN if cur else theme.FG
+                left = Text.assemble(("* " if cur else "  ", Style(color=theme.GREEN)), (b.name, Style(color=colour)))
+                if b.remote:
+                    right = "remote"
+                elif cur:
+                    right = "✓" if st and st.upstream and not (st.ahead or st.behind) else ""
+                else:
+                    right = "" if b.upstream else "local only"
+                items.append(Item(f"b:{b.remote}:{b.name}", left, Text(right, style=gray), b))
+            empty = "No branches yet."
+        else:
+            for s in self.stashes:
+                items.append(Item(f"s:{s.ref}", Text.assemble((s.ref, gray), " ", s.message), Text(), s))
+            empty = f"No stashes in {self.name_of(self.active)}."
+        rl.set_items(items, keep=keep, empty=empty)
+
+    def _file_item(self, id: str, path: str, orig: str | None, code: str | None, data: Any) -> Item:
+        name, folder = _split(path)
+        left = Text.assemble(name, " ", (folder, Style(color=theme.GRAY)))
+        if orig:
+            left.append(f" ← {orig}", style=Style(color=theme.GRAY))
+        return Item(id, left, _letter(code), data)
+
+    def rebuild_changes(self) -> None:
+        rl = self.rows("changes")
+        name = self.name_of(self.active)
+        items: list[Item] = []
+        header = Style(color=theme.GRAY, bold=True)
+        gray = Style(color=theme.GRAY)
+        if self.tab == "Stash":
+            stash = self.selected_stash()
+            if stash is None:
+                rl.set_items([], empty=f"No stashes in {name}.")
+                return
+            items.append(Item("hdr:stash", Text(f"Stash · {stash.message}", style=header), Text(), None, False))
+            for f in self.files_of_stash(stash):
+                items.append(self._file_item(f"st:{stash.ref}:{f.path}", f.path, f.orig, f.code, ("stash", stash, f)))
+            rl.set_items(items)
+            return
+        st = self.status
+        changes = sorted(st.changes, key=lambda c: c.path) if st else []
+        staged = [c for c in changes if c.staged]
+        unstaged = [c for c in changes if c.unstaged]
+        if staged:
+            items.append(Item("hdr:S", Text("Staged Changes", style=header), Text(str(len(staged)), style=gray), ("group", "S")))
+            items += [self._file_item(f"S:{c.path}", c.path, c.orig, c.staged, ("S", c)) for c in staged]
+        if unstaged:
+            items.append(Item("hdr:U", Text("Changes", style=header), Text(str(len(unstaged)), style=gray), ("group", "U")))
+            items += [self._file_item(f"U:{c.path}", c.path, None, c.unstaged, ("U", c)) for c in unstaged]
+        keep = None
+        cur = rl.current
+        if cur is None or cur.id.startswith("st:") or cur.id == "hdr:stash":
+            keep = next((it.id for it in items if not it.id.startswith("hdr:")), None)
+        rl.set_items(items, keep=keep, empty=f"No changes in {name}. Working tree clean.")
+
+    def _commit_row(self, c: Commit) -> Item:
+        left = _lanes(self.graph_line[c.hash])
+        left.append(" ")
+        left.append("▾" if c.hash in self.expanded else "▸", style=Style(color=theme.GRAY))
+        left.append(" ")
+        left.append(c.subject)
+        colours = {"head": theme.CYAN, "local": theme.GREEN, "remote": theme.RED, "tag": theme.YELLOW}
+        for ref in c.refs:
+            label = ref.name if ref.kind != "head" or ref.name == "HEAD" else f"HEAD → {ref.name}"
+            left.append(" ")
+            left.append(f"[{label}]", style=Style(color=colours[ref.kind]))
+        return Item(f"c:{c.hash}", left, Text(c.date, style=Style(color=theme.GRAY)), ("commit", c))
+
+    def rebuild_graph(self) -> None:
+        rl = self.rows("graph")
+        items: list[Item] = []
+        gray = Style(color=theme.GRAY)
+        for c in self.commits:
+            items.append(self._commit_row(c))
+            if c.hash not in self.expanded:
+                continue
+            after = self.graph_after[c.hash]
+            pad = " " * max(0, len(self.graph_line[c.hash].text) - len(after.text))
+            files = self.commit_files.get(c.hash, [])
+            if not self.tree_mode:
+                for f in files:
+                    name, folder = _split(f.path)
+                    left = _lanes(after) + Text(pad + "   ") + Text.assemble(name, " ", (folder, gray))
+                    items.append(Item(f"f:{c.hash}:{f.path}", left, _letter(f.code), ("file", c, f)))
+                continue
+            seen: set[str] = set()
+            for f in sorted(files, key=lambda f: _tree_key(f.path)):
+                parts = f.path.split("/")
+                for depth in range(len(parts) - 1):
+                    d = "/".join(parts[: depth + 1])
+                    if d in seen:
+                        continue
+                    seen.add(d)
+                    left = _lanes(after) + Text(pad + "   " + "  " * depth)
+                    left.append(f"▾ {parts[depth]}", style=Style(color=theme.BLUE))
+                    items.append(Item(f"d:{c.hash}:{d}", left, Text(), None, False))
+                left = _lanes(after) + Text(pad + "   " + "  " * (len(parts) - 1) + parts[-1])
+                items.append(Item(f"f:{c.hash}:{f.path}", left, _letter(f.code), ("file", c, f)))
+        rl.set_items(items, empty="No commits yet.")
+
+    # -------------------------------------------------------------- selection
+    def selected_stash(self) -> Stash | None:
+        if not self.stashes or not self.is_mounted:
+            return None
+        item = self.rows("repo").current
+        if self.tab == "Stash" and item and isinstance(item.data, Stash):
+            return item.data
+        return self.stashes[0]
+
+    def files_of_stash(self, stash: Stash) -> list[FileEntry]:
+        if stash.ref not in self.stash_files:
+            try:
+                self.stash_files[stash.ref] = read_stash_files(self.active, stash.ref)
+            except GitError as e:
+                self.say(e.message, error=True)
+                self.stash_files[stash.ref] = []
+        return self.stash_files[stash.ref]
+
+    def on_row_list_highlighted(self, event: RowList.Highlighted) -> None:
+        rl = event.rowlist
+        if rl.id == "repo-list":
+            item = event.item
+            if self.tab == "Status" and item and item.data != self.active:
+                self.active = item.data
+                self.expanded.clear()
+                self.commit_files.clear()
+                self.loaded_once = False
+                self.say(f"Opened {self.name_of(self.active)}")
+                self.reload()
+                return
+            if self.tab == "Stash":
+                self.rebuild_changes()
+                self.update_titles()
+        elif rl.id == "graph-list" and self.graph_more and rl.cursor >= len(rl.items) - LOAD_MORE_MARGIN:
+            self.load_more()
+        if rl.id == f"{self.owner}-list" or (rl.id == "repo-list" and self.owner == "changes"):
+            self.update_view()
+
+    def on_descendant_focus(self, event: Any) -> None:
+        widget = event.widget
+        if isinstance(widget, RowList) and widget.id:
+            self.owner = widget.id.removesuffix("-list")
+            self.back_to = widget.id
+            self.update_view()
+        self.update_keys()
+
+    def on_diff_view_back(self, event: DiffView.Back) -> None:
+        self.query_one(f"#{self.back_to}", RowList).focus()
+
+    def on_diff_view_layout_changed(self, event: DiffView.LayoutChanged) -> None:
+        self.update_titles()
+
+    def on_panel_tab_clicked(self, event: Panel.TabClicked) -> None:
+        if event.panel.id == "repo":
+            self.set_tab(event.tab)
+            self.rows("repo").focus()
+        elif event.panel.id == "view":
+            self.view.set_layout("side" if event.tab == LAYOUT_TABS["side"] else "inline")
+
+    # ------------------------------------------------------------------ view
+    def update_view(self) -> None:
+        view = self.view
+        item = self.rows(self.owner).current
+        data = item.data if item else None
+        kind = data[0] if isinstance(data, tuple) else None
+        if self.owner == "changes" and kind in ("S", "U"):
+            c: FileChange = data[1]
+            self.show_source(Source("staged", c.path, c.orig) if kind == "S" else Source("unstaged", c.path))
+        elif self.owner == "changes" and kind == "stash":
+            _, stash, f = data
+            if f.untracked_stash:
+                self.show_source(Source("stash", f.path, None, None, f"{stash.ref}^3"))
+            else:
+                self.show_source(Source("stash", f.path, f.orig, f"{stash.ref}^1", stash.ref))
+        elif self.owner == "graph" and kind == "commit":
+            c = data[1]
+            try:
+                text = read_commit_message(self.active, c.hash)
+            except GitError as e:
+                text = e.message
+            n = len(self.commit_files[c.hash]) if c.hash in self.commit_files else None
+            files = f"{n} file{'s' if n != 1 else ''} changed · " if n is not None else ""
+            view.show_text(c.hash[:7], f"{text}\n\n{files}enter to {'fold' if c.hash in self.expanded else 'expand'}")
+        elif self.owner == "graph" and kind == "file":
+            _, c, f = data
+            self.show_source(Source("commit", f.path, f.orig, c.parents[0] if c.parents else None, c.hash))
+        else:
+            hint = {"changes": "Select a file to see its changes.", "graph": "Select a commit or one of its files."}
+            view.clear(hint.get(self.owner, ""))
+        self.update_titles()
+
+    @work(thread=True, exclusive=True, group="view")
+    def show_source(self, src: Source) -> None:
+        worker = get_current_worker()
+        loaded = load(self.active, src)
+        title = f"{src.orig} → {src.path}" if src.orig and src.orig != src.path else src.path
+        if not worker.is_cancelled:
+            self.call_from_thread(self._show_loaded, title, loaded)
+
+    def _show_loaded(self, title: str, loaded: Any) -> None:
+        self.view.show_diff(title, loaded)
+        self.update_titles()
+
+    # --------------------------------------------------------------- dialogs
+    async def confirm(self, title: str, body: str, ok: str = "Confirm", danger: bool = False) -> bool:
+        self.call_after_refresh(self.update_keys)
+        result = await self.push_screen_wait(ConfirmDialog(title, body, ok, danger))
+        self.update_keys()
+        return bool(result)
+
+    async def ask(self, title: str, placeholder: str, ok: str = "OK") -> str | None:
+        self.call_after_refresh(self.update_keys)
+        result = await self.push_screen_wait(InputDialog(title, placeholder, ok))
+        self.update_keys()
+        return result
+
+    # --------------------------------------------------------------- running
+    async def run_actions(self, actions: list[A.Action], done: str) -> None:
+        repo = self.active
+        try:
+            if any(a.prompts for a in actions):
+                last = await self._run_prompting(repo, actions)
+                self.say(last or done)
+            else:
+                await asyncio.to_thread(A.run_quiet, repo, actions)
+                self.say(done)
+        except GitError as e:
+            self.say(e.message, error=True)
+        finally:
+            self.reload()
+
+    async def _run_prompting(self, repo: Path, actions: list[A.Action]) -> str:
+        try:
+            last = ""
+            with self.suspend():
+                for action in actions:
+                    code, last = A.run_in_terminal(repo, action)
+                    if code != 0:
+                        raise GitError(last or f"git {' '.join(action.args)} failed")
+            return last
+        except SuspendNotSupported:
+            try:
+                return await asyncio.to_thread(A.run_quiet, repo, actions, A.PROMPT_OFF_ENV)
+            except GitError as e:
+                if any(w in e.message.lower() for w in PROMPT_WORDS):
+                    raise GitError(f"{e.message} — {A.PROMPT_OFF_HINT}") from e
+                raise
+
+    def start(self, coro: Any) -> None:
+        self.run_worker(coro, group="flow")
+
+    # ---------------------------------------------------------- app actions
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if isinstance(self.screen, ModalScreen) and action in ("focus_panel", "quit_panel"):
+            return False
+        return True
+
+    def action_focus_panel(self, n: int) -> None:
+        self.query_one({1: "#repo-list", 2: "#changes-list", 3: "#graph-list", 4: "#diff"}[n]).focus()
+
+    def action_quit_panel(self) -> None:
+        self.exit()
+
+    def action_quit_now(self) -> None:
+        self.exit()
+
+    def set_tab(self, tab: str) -> None:
+        if tab == self.tab:
+            return
+        self.tab = tab
+        self.rebuild_repo()
+        self.rebuild_changes()
+        self.update_keys()
+        self.update_view()
+
+    def action_tab(self, step: int) -> None:
+        self.set_tab(TABS[(TABS.index(self.tab) + step) % len(TABS)])
+
+    # [1] Repository
+    def action_sync(self) -> None:
+        st = self.status
+        if self.tab != "Status" or st is None:
+            return
+        try:
+            acts = A.sync(st)
+        except A.Refused as e:
+            self.say(e.message, error=True)
+            return
+        self.start(self.run_actions(acts, f"Synced {self.name_of(self.active)}"))
+
+    def action_fetch(self) -> None:
+        if self.tab == "Status":
+            self.start(self.run_actions(A.fetch(), f"Fetched {self.name_of(self.active)}"))
+
+    def _branch(self) -> Branch | None:
+        item = self.rows("repo").current
+        return item.data if self.tab == "Branches" and item and isinstance(item.data, Branch) else None
+
+    def action_switch_branch(self) -> None:
+        b = self._branch()
+        if b is None:
+            return
+        st = self.status
+        if not b.remote and b.current and st and not st.detached:
+            self.say(f"Already on {b.name}")
+            return
+        locals_ = {x.name for x in self.branches if not x.remote}
+        self.start(self.run_actions(A.switch(b, locals_), f"Switched to {b.short}"))
+
+    def action_new_branch(self) -> None:
+        if self.tab != "Branches":
+            return
+
+        async def flow() -> None:
+            name = await self.ask("New branch", "Branch name (from HEAD)", "Create")
+            if name:
+                await self.run_actions(A.create_branch(name), f"Switched to new branch {name}")
+
+        self.start(flow())
+
+    def action_repo_delete(self) -> None:
+        if self.tab == "Branches":
+            self._delete_branch()
+        elif self.tab == "Stash":
+            self._drop_stash()
+
+    def _delete_branch(self) -> None:
+        b = self._branch()
+        if b is None:
+            return
+        st = self.status
+        try:
+            acts = A.delete_branch(b, st.branch if st and not st.detached else None)
+        except A.Refused as e:
+            self.say(e.message, error=True)
+            return
+        if b.remote:
+            body = f"This runs git push {b.remote_name} --delete {b.short}: the branch is removed on the remote."
+        else:
+            body = f"The local branch {b.name} is deleted (git refuses if it is not merged)."
+
+        async def flow() -> None:
+            if await self.confirm(f"Delete {b.name}?", body, "Delete", danger=True):
+                await self.run_actions(acts, f"Deleted {b.name}")
+
+        self.start(flow())
+
+    def _drop_stash(self) -> None:
+        s = self.selected_stash()
+        if s is None:
+            return
+
+        async def flow() -> None:
+            if await self.confirm(f"Drop {s.ref}?", f"“{s.message}” is thrown away. This can't be undone.", "Drop", danger=True):
+                await self.run_actions(A.drop(s.ref), f"Dropped {s.ref}")
+
+        self.start(flow())
+
+    def action_pop(self) -> None:
+        s = self.selected_stash() if self.tab == "Stash" else None
+        if s is None:
+            return
+
+        async def flow() -> None:
+            body = f"“{s.message}” is applied to the working tree and removed from the stash list."
+            if await self.confirm(f"Pop {s.ref}?", body, "Pop"):
+                await self.run_actions(A.pop(s.ref), f"Popped {s.ref}")
+
+        self.start(flow())
+
+    # [2] Changes
+    def _change_data(self) -> tuple[Any, ...] | None:
+        item = self.rows("changes").current
+        return item.data if item and isinstance(item.data, tuple) else None
+
+    def action_stage_toggle(self) -> None:
+        data = self._change_data()
+        st = self.status
+        if data is None or st is None:
+            return
+        if data[0] == "stash":
+            self.say("Stash files can't be staged; pop the stash first")
+            return
+        staged = [c for c in st.changes if c.staged]
+        unstaged = [c for c in st.changes if c.unstaged]
+        if data == ("group", "S"):
+            acts, done = A.unstage(staged, st.unborn), f"Unstaged {len(staged)} files"
+        elif data == ("group", "U"):
+            acts, done = A.stage(unstaged), f"Staged {len(unstaged)} files"
+        elif data[0] == "S":
+            acts, done = A.unstage([data[1]], st.unborn), f"Unstaged {data[1].path}"
+        else:
+            acts, done = A.stage([data[1]]), f"Staged {data[1].path}"
+        self.start(self.run_actions(acts, done))
+
+    def action_commit(self) -> None:
+        st = self.status
+        if st is None or self.tab == "Stash":
+            return
+        n = len([c for c in st.changes if c.staged])
+        if not n:
+            self.say("Nothing staged to commit", error=True)
+            return
+
+        async def flow() -> None:
+            msg = await self.ask(f"Commit {n} staged file{'s' if n != 1 else ''}", "Commit message", "Commit")
+            if msg:
+                await self.run_actions(A.commit(msg), f"Committed: {msg}")
+
+        self.start(flow())
+
+    def action_stash(self) -> None:
+        st = self.status
+        if st is None or self.tab == "Stash":
+            return
+        if not st.changes:
+            self.say("Nothing to stash")
+            return
+        body = f"All {len(st.changes)} changed files, untracked ones included, go into a new stash and the working tree is cleaned."
+
+        async def flow() -> None:
+            if await self.confirm("Stash all changes?", body, "Stash"):
+                await self.run_actions(A.stash_all(), "Stashed all changes")
+
+        self.start(flow())
+
+    def action_discard(self) -> None:
+        data = self._change_data()
+        if data is None or data[0] not in ("S", "U"):
+            if data is not None and data[0] == "group":
+                self.say("Pick a file to discard (D discards all)")
+            return
+        c: FileChange = data[1]
+        staged = data[0] == "S"
+        if staged:
+            body = f"All changes to {c.path}, staged and not, are thrown away."
+            if c.staged == "A":
+                body += " The new file is deleted."
+        else:
+            body = f"The unstaged changes to {c.path} are thrown away."
+            if c.unstaged == "U":
+                body += " The untracked file is deleted."
+
+        async def flow() -> None:
+            if await self.confirm("Discard changes?", body, "Discard", danger=True):
+                await self.run_actions(A.discard(c, staged), f"Discarded {c.path}")
+
+        self.start(flow())
+
+    def action_discard_all(self) -> None:
+        st = self.status
+        if st is None or self.tab == "Stash":
+            return
+        if not st.changes:
+            self.say("Nothing to discard")
+            return
+        name = self.name_of(self.active)
+        body = f"Every change in {name} is thrown away ({len(st.changes)} files). Untracked files are deleted too. This can't be undone."
+
+        async def flow() -> None:
+            if await self.confirm("Discard all changes?", body, "Discard all", danger=True):
+                await self.run_actions(A.discard_all(st.unborn), f"Discarded all changes in {name}")
+
+        self.start(flow())
+
+    # [3] Graph
+    def _commit(self) -> Commit | None:
+        item = self.rows("graph").current
+        return item.data[1] if item and isinstance(item.data, tuple) else None
+
+    def action_expand(self) -> None:
+        item = self.rows("graph").current
+        if not item or not isinstance(item.data, tuple) or item.data[0] != "commit":
+            return
+        c: Commit = item.data[1]
+        if c.hash in self.expanded:
+            self.expanded.discard(c.hash)
+        else:
+            if c.hash not in self.commit_files:
+                try:
+                    parent = c.parents[0] if c.parents else None
+                    self.commit_files[c.hash] = read_commit_files(self.active, c.hash, parent)
+                except GitError as e:
+                    self.say(e.message, error=True)
+                    return
+            self.expanded.add(c.hash)
+        self.rebuild_graph()
+        self.update_view()
+
+    def action_toggle_tree(self) -> None:
+        self.tree_mode = not self.tree_mode
+        self.rebuild_graph()
+        self.update_titles()
+        self.update_keys()
+
+    def action_checkout_commit(self) -> None:
+        c = self._commit()
+        if c is None:
+            return
+
+        async def flow() -> None:
+            if await self.confirm(f"Check out {c.hash[:7]}?", f"“{c.subject}”. HEAD will be detached (no branch).", "Check out"):
+                await self.run_actions(A.checkout_commit(c.hash), f"HEAD is now at {c.hash[:7]}")
+
+        self.start(flow())
+
+    def action_revert(self) -> None:
+        c = self._commit()
+        if c is None:
+            return
+        st = self.status
+        where = st.branch if st and st.branch and not st.detached else "the detached HEAD"
+
+        async def flow() -> None:
+            if await self.confirm(f"Revert {c.hash[:7]}?", f"A new commit on {where} undoes “{c.subject}”.", "Revert"):
+                await self.run_actions(A.revert(c.hash, len(c.parents) > 1), f"Reverted {c.hash[:7]}")
+
+        self.start(flow())
+
+    def action_copy_hash(self) -> None:
+        c = self._commit()
+        if c is None:
+            return
+        self.copy_to_clipboard(c.hash)
+        self.say(f"Copied {c.hash}")

@@ -250,7 +250,7 @@ def read_log(repo: Path, skip: int, count: int) -> list[Commit]:
         f"--skip={skip}",
         f"--max-count={count}",
         "-z",
-        "--format=%H%x1f%P%x1f%an%x1f%as%x1f%s%x1f%D",
+        "--format=%H%x1f%P%x1f%an%x1f%ar%x1f%s%x1f%D",
     )
     commits = []
     for entry in out.split("\0"):
