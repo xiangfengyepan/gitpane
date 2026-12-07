@@ -1,0 +1,22 @@
+[project]
+name = "gitpane"
+version = "0.1.0"
+description = "A VS Code Source Control-style git terminal app"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["textual>=8.2,<9"]
+
+[project.scripts]
+gitpane = "gitpane.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
