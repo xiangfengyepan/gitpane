@@ -39,7 +39,7 @@ from .reads import (
 from .widgets.dialogs import ConfirmDialog, InputDialog
 from .widgets.panel import Panel
 from .widgets.rowlist import Item, RowList
-from .widgets.view import DiffView
+from .widgets.view import DiffView, prepare
 
 PAGE = 200
 LOAD_MORE_MARGIN = 20
@@ -150,6 +150,7 @@ class GitpaneApp(App[None]):
         self.loaded_once = False
         self.keys_text = ""
         self.message_text = ""
+        self.view_gen = 0  # bumped whenever [4] is asked to show something new
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -214,23 +215,28 @@ class GitpaneApp(App[None]):
         elif fid == "graph-list":
             hint = HINTS["graph"].format(mode="List view" if self.tree_mode else "Tree view")
         elif fid == "diff":
-            hint = HINTS["view"]
+            lines = self.view.line_range()
+            hint = HINTS["view"] + (f" | {lines}" if lines else "")
         else:
             hint = ""
         self.keys_text = hint
         self.query_one("#keys", Static).update(Text(hint))
 
     # ------------------------------------------------------------------ reload
+    @staticmethod
+    def _read_status(repo: Path) -> RepoStatus | None:
+        try:
+            return read_status(repo)
+        except (GitError, OSError):
+            return None
+
     @work(thread=True, exclusive=True, group="reload")
     def reload(self) -> None:
+        """Read the active repo first and show it, then refresh the other repos' rows."""
         worker = get_current_worker()
-        statuses: dict[Path, RepoStatus | None] = {}
-        for repo in self.repos:
-            try:
-                statuses[repo] = read_status(repo)
-            except (GitError, OSError):
-                statuses[repo] = None
         active = self.active
+        statuses = dict(self.statuses)
+        statuses[active] = self._read_status(active)
         snap: dict[str, Any] = {}
         try:
             count = max(PAGE, len(self.commits)) if self.loaded_once else PAGE
@@ -240,25 +246,35 @@ class GitpaneApp(App[None]):
             snap["count"] = count
         except (GitError, OSError) as e:
             snap["error"] = getattr(e, "message", str(e))
+        if worker.is_cancelled:
+            return
+        self.call_from_thread(self._apply, active, statuses, snap)
+        others = {repo: self._read_status(repo) for repo in self.repos if repo != active}
         if not worker.is_cancelled:
-            self.call_from_thread(self._apply, active, statuses, snap)
+            self.call_from_thread(self._apply_others, others)
+
+    def _apply_others(self, others: dict[Path, RepoStatus | None]) -> None:
+        self.statuses.update(others)
+        if self.tab == "Status":
+            self.rebuild_repo()
 
     def _apply(self, active: Path, statuses: dict[Path, RepoStatus | None], snap: dict[str, Any]) -> None:
+        if active != self.active:
+            return  # a newer reload for the repo now selected is on its way
         self.statuses = statuses
-        if active == self.active:
-            if "error" in snap:
-                self.say(snap["error"], error=True)
-                self.branches, self.stashes, commits = [], [], []
-                self.graph_more = False
-            else:
-                self.branches = snap["branches"]
-                self.stashes = snap["stashes"]
-                commits = snap["commits"]
-                self.graph_more = len(commits) >= snap["count"]
-            self.stash_files = {}
-            self.commit_files = {k: v for k, v in self.commit_files.items() if k in self.expanded}
-            self._layout_graph(commits)
-            self.loaded_once = True
+        if "error" in snap:
+            self.say(snap["error"], error=True)
+            self.branches, self.stashes, commits = [], [], []
+            self.graph_more = False
+        else:
+            self.branches = snap["branches"]
+            self.stashes = snap["stashes"]
+            commits = snap["commits"]
+            self.graph_more = len(commits) >= snap["count"]
+        self.stash_files = {}
+        self.commit_files = {k: v for k, v in self.commit_files.items() if k in self.expanded}
+        self._layout_graph(commits)
+        self.loaded_once = True
         self.rebuild_all()
 
     def _layout_graph(self, commits: list[Commit]) -> None:
@@ -300,6 +316,8 @@ class GitpaneApp(App[None]):
             return Text("!", style=Style(color=theme.RED))
         if st.upstream is None:
             return Text("·", style=Style(color=theme.GRAY))
+        if st.upstream_gone:
+            return Text("✗", style=Style(color=theme.RED))
         if st.ahead or st.behind:
             parts = ([f"↑{st.ahead}"] if st.ahead else []) + ([f"↓{st.behind}"] if st.behind else [])
             return Text(" ".join(parts), style=Style(color=theme.YELLOW))
@@ -339,7 +357,10 @@ class GitpaneApp(App[None]):
                 if b.remote:
                     right = "remote"
                 elif cur:
-                    right = "✓" if st and st.upstream and not (st.ahead or st.behind) else ""
+                    if st and st.upstream_gone:
+                        right = "upstream gone"
+                    else:
+                        right = "✓" if st and st.upstream and not (st.ahead or st.behind) else ""
                 else:
                     right = "" if b.upstream else "local only"
                 items.append(Item(f"b:{b.remote}:{b.name}", left, Text(right, style=gray), b))
@@ -457,12 +478,7 @@ class GitpaneApp(App[None]):
         if rl.id == "repo-list":
             item = event.item
             if self.tab == "Status" and item and item.data != self.active:
-                self.active = item.data
-                self.expanded.clear()
-                self.commit_files.clear()
-                self.loaded_once = False
-                self.say(f"Opened {self.name_of(self.active)}")
-                self.reload()
+                self.switch_repo(item.data)
                 return
             if self.tab == "Stash":
                 self.rebuild_changes()
@@ -471,6 +487,39 @@ class GitpaneApp(App[None]):
             self.load_more()
         if rl.id == f"{self.owner}-list" or (rl.id == "repo-list" and self.owner == "changes"):
             self.update_view()
+
+    def switch_repo(self, repo: Path) -> None:
+        """Make `repo` active. The old repo's branches, stashes and commits are dropped at
+        once, so no key can act on them while the new repo loads."""
+        self.active = repo
+        self.branches, self.stashes, self.stash_files = [], [], {}
+        self.expanded.clear()
+        self.commit_files.clear()
+        self._layout_graph([])
+        self.graph_more = False
+        self.loaded_once = False
+        self.say(f"Opened {self.name_of(repo)}")
+        self.rebuild_changes()
+        self.rebuild_graph()
+        self.update_view()
+        self.reload()
+
+    def on_row_list_clicked(self, event: RowList.Clicked) -> None:
+        data = event.item.data
+        if event.rowlist.id == "graph-list" and isinstance(data, tuple) and data[0] == "commit":
+            self.action_expand()
+
+    def on_row_list_scrolled(self, event: RowList.Scrolled) -> None:
+        rl = event.rowlist
+        if rl.id != "graph-list" or not self.graph_more:
+            return
+        bottom = int(rl.scroll_offset.y) + rl.scrollable_content_region.height
+        if bottom >= len(rl.items) - LOAD_MORE_MARGIN:
+            self.call_later(self.load_more)
+
+    def on_diff_view_moved(self, event: DiffView.Moved) -> None:
+        if self.focused is self.view:
+            self.update_keys()
 
     def on_descendant_focus(self, event: Any) -> None:
         widget = event.widget
@@ -495,6 +544,7 @@ class GitpaneApp(App[None]):
 
     # ------------------------------------------------------------------ view
     def update_view(self) -> None:
+        self.view_gen += 1
         view = self.view
         item = self.rows(self.owner).current
         data = item.data if item else None
@@ -525,16 +575,22 @@ class GitpaneApp(App[None]):
             view.clear(hint.get(self.owner, ""))
         self.update_titles()
 
-    @work(thread=True, exclusive=True, group="view")
     def show_source(self, src: Source) -> None:
+        self._load_source(src, self.active, self.view_gen)
+
+    @work(thread=True, exclusive=True, group="view")
+    def _load_source(self, src: Source, repo: Path, gen: int) -> None:
         worker = get_current_worker()
-        loaded = load(self.active, src)
+        loaded = load(repo, src)
+        rows = prepare(loaded)
         title = f"{src.orig} → {src.path}" if src.orig and src.orig != src.path else src.path
         if not worker.is_cancelled:
-            self.call_from_thread(self._show_loaded, title, loaded)
+            self.call_from_thread(self._show_loaded, title, loaded, rows, gen)
 
-    def _show_loaded(self, title: str, loaded: Any) -> None:
-        self.view.show_diff(title, loaded)
+    def _show_loaded(self, title: str, loaded: Any, rows: Any, gen: int) -> None:
+        if gen != self.view_gen:
+            return  # [4] has moved on to something else since this was requested
+        self.view.show_diff(title, loaded, rows)
         self.update_titles()
 
     # --------------------------------------------------------------- dialogs
@@ -772,6 +828,8 @@ class GitpaneApp(App[None]):
             body = f"All changes to {c.path}, staged and not, are thrown away."
             if c.staged == "A":
                 body += " The new file is deleted."
+            elif c.staged == "R" and c.orig:
+                body = f"The rename is undone: {c.orig} is restored as in the last commit and {c.path} is deleted."
         else:
             body = f"The unstaged changes to {c.path} are thrown away."
             if c.unstaged == "U":

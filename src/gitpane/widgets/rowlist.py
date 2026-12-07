@@ -46,6 +46,17 @@ class RowList(ScrollView, can_focus=True):
             self.rowlist = rowlist
             self.item = item
 
+    class Clicked(Message):
+        def __init__(self, rowlist: "RowList", item: Item) -> None:
+            super().__init__()
+            self.rowlist = rowlist
+            self.item = item
+
+    class Scrolled(Message):
+        def __init__(self, rowlist: "RowList") -> None:
+            super().__init__()
+            self.rowlist = rowlist
+
     def __init__(self, empty: str = "", **kw: Any) -> None:
         super().__init__(**kw)
         self.items: list[Item] = []
@@ -131,6 +142,11 @@ class RowList(ScrollView, can_focus=True):
         row = int(self.scroll_offset.y) + event.y
         if 0 <= row < len(self.items) and self.items[row].selectable:
             self.select(row)
+            self.post_message(self.Clicked(self, self.items[row]))
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        self.post_message(self.Scrolled(self))
 
     def on_resize(self, event: events.Resize) -> None:
         self.virtual_size = Size(self.size.width, len(self.items))

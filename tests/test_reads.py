@@ -119,3 +119,16 @@ def test_commit_files_root_and_rename(make_repo):
     files = read_commit_files(repo, h, root)
     assert [(f.path, f.orig, f.code) for f in files] == [("b.txt", "a.txt", "R")]
     assert read_commit_message(repo, h).startswith(f"commit {h}")
+
+
+def test_upstream_gone(make_repo, tmp_path: Path):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    bare = tmp_path / "remote.git"
+    sh(tmp_path, "init", "-q", "--bare", str(bare))
+    sh(repo, "remote", "add", "origin", str(bare))
+    sh(repo, "push", "-q", "-u", "origin", "main:gone")
+    sh(repo, "branch", "-q", "--set-upstream-to=origin/gone")
+    assert not read_status(repo).upstream_gone
+    sh(repo, "update-ref", "-d", "refs/remotes/origin/gone")
+    assert read_status(repo).upstream_gone

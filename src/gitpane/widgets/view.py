@@ -16,6 +16,12 @@ from textual.strip import Strip
 from .. import theme
 from ..diff import Loaded, Row, change_starts, inline, side_by_side
 
+
+def prepare(loaded: Loaded) -> tuple[list[Row], list[Row]]:
+    """Both layouts' rows; slow for big files, so callers run it off the UI thread."""
+    old, new = loaded.old or [], loaded.new or []
+    return side_by_side(old, new), inline(old, new)
+
 NUM = 5  # "1234 "
 HATCH = "╱"
 CONTEXT = 2
@@ -45,6 +51,9 @@ class DiffView(ScrollView, can_focus=True):
 
     class Back(Message):
         pass
+
+    class Moved(Message):
+        """Scrolled or content changed: the visible line range may differ."""
 
     def __init__(self, **kw: Any) -> None:
         super().__init__(**kw)
@@ -86,12 +95,10 @@ class DiffView(ScrollView, can_focus=True):
             lines += textwrap.wrap(line, width, subsequent_indent=" " * indent, break_long_words=True) or [""]
         self.text_lines = lines
 
-    def show_diff(self, title: str, loaded: Loaded) -> None:
+    def show_diff(self, title: str, loaded: Loaded, rows: tuple[list[Row], list[Row]] | None = None) -> None:
         self._ensure_layout()
-        old, new = loaded.old or [], loaded.new or []
         self.mode, self.title, self.note = "diff", title, loaded.note
-        self._side = side_by_side(old, new)
-        self._inline = inline(old, new)
+        self._side, self._inline = rows if rows is not None else prepare(loaded)
         self._reset(self._height())
         self.call_after_refresh(self._to_first_change)
 
@@ -115,6 +122,19 @@ class DiffView(ScrollView, can_focus=True):
         self.virtual_size = Size(self.size.width, max(height, 1))
         self.scroll_to(y=0, animate=False, immediate=True)
         self.refresh()
+        self.post_message(self.Moved())
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        self.post_message(self.Moved())
+
+    def line_range(self) -> str:
+        total = self._height()
+        if self.mode == "empty" or total == 0:
+            return ""
+        top = int(self.scroll_offset.y)
+        last = min(total, top + max(1, self.scrollable_content_region.height))
+        return f"Lines {top + 1}–{last} of {total}"
 
     # ---- actions ----------------------------------------------------------
     def action_scroll_by(self, n: int) -> None:
@@ -172,9 +192,12 @@ class DiffView(ScrollView, can_focus=True):
         base = Style(bgcolor=theme.GROUND, color=theme.FG)
         return Strip(list(text.render(self.app.console))).apply_style(base).crop_extend(0, width, base)
 
-    def _cut(self, s: str, width: int) -> str:
-        s = s.expandtabs(4)[self.x:]
-        return s[:width].ljust(width) if width > 0 else ""
+    def _cut(self, s: str, width: int, style: Style | None = None) -> Text:
+        """`s` panned by `self.x` characters, cropped and padded to `width` screen cells
+        (wide characters such as CJK take two cells)."""
+        t = Text(s.expandtabs(4)[self.x:], style=style or Style())
+        t.truncate(max(0, width), pad=True)
+        return t
 
     def render_line(self, y: int) -> Strip:
         width = self.scrollable_content_region.width
@@ -187,7 +210,7 @@ class DiffView(ScrollView, can_focus=True):
                 return self._strip(Text(""), width)
             line = self.text_lines[row]
             style = Style(color=theme.YELLOW) if row == 0 and line.startswith("commit ") else Style()
-            return self._strip(Text(" " + self._cut(line, width - 1), style=style), width)
+            return self._strip(Text(" ") + self._cut(line, width - 1, style), width)
         if self.note:
             if row == 0:
                 return self._strip(Text(" " + self.note, style=Style(color=theme.YELLOW)), width)
@@ -208,7 +231,7 @@ class DiffView(ScrollView, can_focus=True):
         if kind == "changed" or kind == ("removed" if old else "added"):
             bg = theme.REMOVED_BG if old else theme.ADDED_BG
         num = Text(f"{no:>4} ", style=Style(color=theme.GRAY, bgcolor=bg))
-        return num + Text(self._cut(text or "", tw), style=Style(bgcolor=bg))
+        return num + self._cut(text or "", tw, Style(bgcolor=bg))
 
     def _side_line(self, r: Row, width: int) -> Text:
         left_w = (width - 1) // 2
@@ -228,4 +251,4 @@ class DiffView(ScrollView, can_focus=True):
         tw = max(0, width - 11)
         nums = Text(f"{o} {n} ", style=Style(color=theme.GRAY, bgcolor=bg))
         sign_t = Text(sign, style=Style(color=theme.RED if sign == "-" else theme.GREEN, bgcolor=bg))
-        return nums + sign_t + Text(" " + self._cut(text or "", tw - 1), style=Style(bgcolor=bg))
+        return nums + sign_t + Text(" ", style=Style(bgcolor=bg)) + self._cut(text or "", tw - 1, Style(bgcolor=bg))

@@ -49,6 +49,7 @@ class RepoStatus:
     ahead: int
     behind: int
     changes: list[FileChange] = field(default_factory=list)
+    upstream_gone: bool = False
 
     @property
     def detached(self) -> bool:
@@ -66,6 +67,7 @@ def read_status(repo: Path) -> RepoStatus:
     head: str | None = None
     upstream: str | None = None
     ahead = behind = 0
+    has_ab = False
     changes: list[FileChange] = []
     i = 0
     while i < len(parts):
@@ -84,6 +86,7 @@ def read_status(repo: Path) -> RepoStatus:
         elif line.startswith("# branch.ab "):
             a, b = line[len("# branch.ab "):].split()
             ahead, behind = int(a), -int(b)
+            has_ab = True
         elif line.startswith("1 "):
             f = line.split(" ", 8)
             changes.append(FileChange(f[8], None, f[1][0], f[1][1]))
@@ -97,7 +100,7 @@ def read_status(repo: Path) -> RepoStatus:
             changes.append(FileChange(f[10], None, ".", "!"))
         elif line.startswith("? "):
             changes.append(FileChange(line[2:], None, "?", "?"))
-    return RepoStatus(repo, branch, head, upstream, ahead, behind, changes)
+    return RepoStatus(repo, branch, head, upstream, ahead, behind, changes, upstream is not None and not has_ab)
 
 
 @dataclass(frozen=True)

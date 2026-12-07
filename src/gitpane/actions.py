@@ -9,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .gitcli import GitError, git, last_line
+from .gitcli import GitError, error_line, git, last_line
 from .reads import Branch, FileChange, RepoStatus
 
 PROMPT_OFF_HINT = "git needs a password or passphrase — set up an SSH agent or a credential manager"
@@ -20,6 +20,11 @@ PROMPT_OFF_ENV = {"GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
 class Action:
     args: list[str]
     prompts: bool = False  # may need the owner's terminal (passphrase, login, hooks, signing)
+
+
+# Commands that name files take them literally: `pages/[id].tsx` must never match other
+# files. (Not set globally: `git stash -u` relies on magic pathspecs internally.)
+LIT = "--literal-pathspecs"
 
 
 class Refused(Exception):
@@ -40,30 +45,30 @@ def _paths(changes: list[FileChange]) -> list[str]:
 
 
 def stage(changes: list[FileChange]) -> list[Action]:
-    return [Action(["add", "-A", "--", *_paths(changes)])]
+    # Only the current paths: a staged rename's old path is already gone from disk and index.
+    return [Action([LIT, "add", "-A", "--", *dict.fromkeys(c.path for c in changes)])]
 
 
 def unstage(changes: list[FileChange], unborn: bool) -> list[Action]:
     if unborn:
-        return [Action(["rm", "-q", "--cached", "-r", "--", *_paths(changes)])]
-    return [Action(["restore", "--staged", "--", *_paths(changes)])]
+        return [Action([LIT, "rm", "-q", "--cached", "-r", "--", *_paths(changes)])]
+    return [Action([LIT, "restore", "--staged", "--", *_paths(changes)])]
 
 
 def discard(change: FileChange, staged_entry: bool) -> list[Action]:
     p = change.path
     if not staged_entry:
         if change.unstaged == "U":
-            return [Action(["clean", "-f", "--", p])]
-        return [Action(["restore", "--worktree", "--", p])]
+            return [Action([LIT, "clean", "-f", "--", p])]
+        return [Action([LIT, "restore", "--worktree", "--", p])]
     if change.staged == "A":
-        return [Action(["rm", "-q", "-f", "--cached", "--", p]), Action(["clean", "-f", "--", p])]
+        return [Action([LIT, "rm", "-q", "-f", "--", p])]
     if change.staged == "R" and change.orig:
         return [
-            Action(["restore", "--source=HEAD", "--staged", "--worktree", "--", change.orig]),
-            Action(["rm", "-q", "-f", "--cached", "--", p]),
-            Action(["clean", "-f", "--", p]),
+            Action([LIT, "restore", "--source=HEAD", "--staged", "--worktree", "--", change.orig]),
+            Action([LIT, "rm", "-q", "-f", "--", p]),
         ]
-    return [Action(["restore", "--source=HEAD", "--staged", "--worktree", "--", p])]
+    return [Action([LIT, "restore", "--source=HEAD", "--staged", "--worktree", "--", p])]
 
 
 def discard_all(unborn: bool) -> list[Action]:
@@ -116,7 +121,7 @@ def revert(hash: str, merge: bool) -> list[Action]:
 
 
 def fetch() -> list[Action]:
-    return [Action(["fetch", "--all", "--prune"], prompts=True)]
+    return [Action(["fetch", "--all"], prompts=True)]
 
 
 def sync(status: RepoStatus) -> list[Action]:
@@ -147,15 +152,15 @@ def run_in_terminal(repo: Path, action: Action) -> tuple[int, str]:
         stderr=subprocess.STDOUT,
         env=dict(os.environ),
     )
-    last = ""
+    out: list[str] = []
     assert proc.stdout is not None
     for raw in proc.stdout:
         line = raw.decode("utf-8", "replace")
         print(line, end="", file=term, flush=True)
-        if line.strip():
-            last = line.strip()
+        out.append(line)
     code = proc.wait()
-    return code, last
+    text = "".join(out)
+    return code, (last_line(text) if code == 0 else error_line(text))
 
 
 __all__ = [

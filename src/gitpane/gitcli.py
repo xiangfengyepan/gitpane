@@ -32,6 +32,17 @@ def last_line(text: str) -> str:
     return ""
 
 
+def error_line(text: str) -> str:
+    """The most useful line of git's error output: the first `error:`/`fatal:` line,
+    else the last line that is not a `hint:`."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in lines:
+        if line.startswith(("error:", "fatal:")):
+            return line
+    rest = [line for line in lines if not line.startswith("hint:")]
+    return rest[-1] if rest else (lines[-1] if lines else "")
+
+
 def git_bytes(repo: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -41,7 +52,7 @@ def git_bytes(repo: Path, *args: str, env: dict[str, str] | None = None) -> byte
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace")
-        msg = last_line(err) or last_line(proc.stdout.decode("utf-8", "replace"))
+        msg = error_line(err) or error_line(proc.stdout.decode("utf-8", "replace"))
         raise GitError(msg or f"git {' '.join(args)} failed")
     return proc.stdout
 

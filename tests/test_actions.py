@@ -160,3 +160,50 @@ def test_run_in_terminal_returns_last_line(make_repo, capfd):
     sh(repo, "add", "a")
     code, last = A.run_in_terminal(repo, A.commit("x")[0])
     assert code == 0 and "1 file changed" in last
+
+
+def test_glob_characters_are_literal(make_repo):
+    repo = make_repo()
+    commit(repo, {"pages/[id].tsx": "1\n", "pages/i.tsx": "1\n", "pages/d.tsx": "1\n"})
+    write(repo, {"pages/[id].tsx": "2\n", "pages/i.tsx": "keep\n", "x[12].txt": "u\n", "x1.txt": "u\n"})
+    A.run_quiet(repo, A.discard(change(repo, "pages/[id].tsx"), staged_entry=False))
+    A.run_quiet(repo, A.discard(change(repo, "x[12].txt"), staged_entry=False))
+    assert (repo / "pages/[id].tsx").read_text() == "1\n"
+    assert (repo / "pages/i.tsx").read_text() == "keep\n"
+    assert (repo / "x1.txt").exists() and not (repo / "x[12].txt").exists()
+
+
+def test_stage_renamed_then_edited(make_repo):
+    repo = make_repo()
+    body = "".join(f"line {i}\n" for i in range(20))
+    commit(repo, {"old.txt": body})
+    sh(repo, "mv", "old.txt", "new.txt")
+    write(repo, {"new.txt": body + "one more\n"})
+    A.run_quiet(repo, A.stage([change(repo, "new.txt")]))
+    c = change(repo, "new.txt")
+    assert c.staged == "R" and c.unstaged is None
+
+
+def test_discard_ignored_staged_new_file(make_repo):
+    repo = make_repo()
+    commit(repo, {".gitignore": "*.log\n"})
+    write(repo, {"a.log": "x\n"})
+    sh(repo, "add", "-f", "a.log")
+    A.run_quiet(repo, A.discard(change(repo, "a.log"), staged_entry=True))
+    assert not (repo / "a.log").exists()
+
+
+def test_error_line_prefers_error_over_hint_and_aborting(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    sh(repo, "switch", "-q", "-c", "other")
+    commit(repo, {"a": "2\n"})
+    sh(repo, "switch", "-q", "main")
+    write(repo, {"a": "local\n"})
+    with pytest.raises(GitError) as e:
+        A.run_quiet(repo, A.switch(read_branches(repo)[1], set()))
+    assert e.value.message.startswith("error:") and "overwritten" in e.value.message
+    sh(repo, "checkout", "-q", "--", "a")
+    with pytest.raises(GitError) as e:
+        A.run_quiet(repo, A.delete_branch(read_branches(repo)[1], current="main"))
+    assert "not fully merged" in e.value.message

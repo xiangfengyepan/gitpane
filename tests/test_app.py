@@ -417,3 +417,63 @@ async def test_commit_message_wraps(make_repo):
         assert app.view.mode == "text"
         assert all(len(line) <= width - 2 for line in app.view.text_lines)
         assert sum("word" in line for line in app.view.text_lines) > 1
+
+
+async def test_switch_repo_drops_old_lists_at_once(repos):
+    a, b = repos
+    app = GitpaneApp([a, b])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        assert app.branches and app.commits
+        app.switch_repo(b)
+        assert app.branches == [] and app.stashes == [] and app.commits == []
+        assert ids(app, "graph") == []
+        await settle(pilot, app)
+        assert [x.name for x in app.branches] == ["main"]
+
+
+async def test_old_diff_does_not_replace_newer_view(repos):
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("down", "1")
+        await settle(pilot, app)
+        assert app.view.mode == "empty"
+
+
+async def test_click_commit_expands_and_wheel_loads_more(make_repo):
+    repo = make_repo("many")
+    for i in range(230):
+        sh(repo, "commit", "-q", "--allow-empty", "-m", f"c{i}")
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.click("#graph-list", offset=(5, 0))
+        await settle(pilot, app)
+        assert app.commits[0].hash in app.expanded
+        app.rows("graph").scroll_end(animate=False, immediate=True)
+        await settle(pilot, app)
+        assert len(app.commits) == 230
+
+
+async def test_view_line_range_in_keys(make_repo):
+    repo = make_repo("range")
+    commit(repo, {"f.txt": "".join(f"{i}\n" for i in range(100))})
+    write(repo, {"f.txt": "".join(f"{i}\n" for i in range(101))})
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("4")
+        await settle(pilot, app)
+        assert "Lines " in app.keys_text and "of 101" in app.keys_text
+
+
+def test_wide_characters_keep_columns():
+    from gitpane.diff import Row
+    from gitpane.widgets.view import DiffView
+
+    view = DiffView()
+    view.layout_mode = "side"
+    row = Row("changed", 1, "中文" * 40, 1, "abc")
+    assert view._side_line(row, 60).cell_len == 60
+    assert view._inline_line(Row("added", None, None, 1, "中文" * 40), 60).cell_len == 60
