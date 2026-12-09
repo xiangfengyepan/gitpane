@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +50,8 @@ class Row:
     old: str | None
     new_no: int | None
     new: str | None
+    old_spans: tuple[tuple[int, int], ...] = ()  # word-level changes, as character ranges
+    new_spans: tuple[tuple[int, int], ...] = ()
 
 
 def _blob(repo: Path, spec: str) -> bytes | None:
@@ -124,36 +127,77 @@ def vimdiff_files(repo: Path, src: Source, tmp: Path) -> tuple[Path, Path]:
     return copy("old", old), copy("new", new)
 
 
-def _opcodes(old: list[str], new: list[str]):
+TAB = 4
+WORD_RE = re.compile(r"\w+|\s+|[^\w\s]")
+MAX_WORD_DIFF = 2000  # chars in a line pair; longer pairs keep only the line background
+
+
+def word_spans(a: str, b: str) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+    """The character ranges that differ between two versions of a line, word by word."""
+    if len(a) + len(b) > MAX_WORD_DIFF:
+        return (), ()
+    ta, tb = WORD_RE.findall(a), WORD_RE.findall(b)
+    pa, pb = [0], [0]
+    for t in ta:
+        pa.append(pa[-1] + len(t))
+    for t in tb:
+        pb.append(pb[-1] + len(t))
+    sa: list[tuple[int, int]] = []
+    sb: list[tuple[int, int]] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ta, tb, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        if i2 > i1:
+            sa.append((pa[i1], pa[i2]))
+        if j2 > j1:
+            sb.append((pb[j1], pb[j2]))
+    return tuple(sa), tuple(sb)
+
+
+def _opcodes(old: list[str], new: list[str], ignore_ws: bool = False):
+    if ignore_ws:  # VS Code's "ignore trim whitespace": leading and trailing spaces don't count
+        old, new = [s.strip() for s in old], [s.strip() for s in new]
     return difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
 
 
-def side_by_side(old: list[str], new: list[str]) -> list[Row]:
+def _shown(lines: list[str]) -> list[str]:
+    return [s.expandtabs(TAB) for s in lines]
+
+
+def side_by_side(old: list[str], new: list[str], ignore_ws: bool = False) -> list[Row]:
+    """The two versions next to each other. Row text has its tabs expanded; the comparison
+    uses the raw lines, so a tab that became spaces still counts as a change."""
+    so, sn = _shown(old), _shown(new)
     rows: list[Row] = []
-    for tag, i1, i2, j1, j2 in _opcodes(old, new):
+    for tag, i1, i2, j1, j2 in _opcodes(old, new, ignore_ws):
         if tag == "equal":
-            rows += [Row("same", i + 1, old[i], j + 1, new[j]) for i, j in zip(range(i1, i2), range(j1, j2))]
+            rows += [Row("same", i + 1, so[i], j + 1, sn[j]) for i, j in zip(range(i1, i2), range(j1, j2))]
             continue
         n_old, n_new = i2 - i1, j2 - j1
         for k in range(max(n_old, n_new)):
             i, j = i1 + k, j1 + k
             if k < n_old and k < n_new:
-                rows.append(Row("changed", i + 1, old[i], j + 1, new[j]))
+                rows.append(Row("changed", i + 1, so[i], j + 1, sn[j], *word_spans(so[i], sn[j])))
             elif k < n_old:
-                rows.append(Row("removed", i + 1, old[i], None, None))
+                rows.append(Row("removed", i + 1, so[i], None, None))
             else:
-                rows.append(Row("added", None, None, j + 1, new[j]))
+                rows.append(Row("added", None, None, j + 1, sn[j]))
     return rows
 
 
-def inline(old: list[str], new: list[str]) -> list[Row]:
+def inline(old: list[str], new: list[str], ignore_ws: bool = False) -> list[Row]:
+    so, sn = _shown(old), _shown(new)
     rows: list[Row] = []
-    for tag, i1, i2, j1, j2 in _opcodes(old, new):
+    for tag, i1, i2, j1, j2 in _opcodes(old, new, ignore_ws):
         if tag == "equal":
-            rows += [Row("same", i + 1, old[i], j + 1, new[j]) for i, j in zip(range(i1, i2), range(j1, j2))]
+            rows += [Row("same", i + 1, so[i], j + 1, sn[j]) for i, j in zip(range(i1, i2), range(j1, j2))]
             continue
-        rows += [Row("removed", i + 1, old[i], None, None) for i in range(i1, i2)]
-        rows += [Row("added", None, None, j + 1, new[j]) for j in range(j1, j2)]
+        n = min(i2 - i1, j2 - j1)  # the k-th removed line pairs with the k-th added one for word spans
+        spans = [word_spans(so[i1 + k], sn[j1 + k]) for k in range(n)]
+        for k in range(i2 - i1):
+            rows.append(Row("removed", i1 + k + 1, so[i1 + k], None, None, spans[k][0] if k < n else ()))
+        for k in range(j2 - j1):
+            rows.append(Row("added", None, None, j1 + k + 1, sn[j1 + k], (), spans[k][1] if k < n else ()))
     return rows
 
 

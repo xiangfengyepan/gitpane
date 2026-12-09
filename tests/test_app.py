@@ -395,8 +395,14 @@ async def test_view_layout_and_next_change(make_repo):
         await settle(pilot, app)
         view = app.view
         assert view.layout_mode == "side"
+        # Unchanged regions start folded: 3 lines of context around each change.
+        folds = [it for it in view.items if it[0] == "fold"]
+        assert [(a, b) for _, a, b in folds] == [(0, 7), (14, 147), (154, 200)]
+        await pilot.press("4", "z")
+        assert not any(it[0] == "fold" for it in view.items)
+        await pilot.press("g", "right_square_bracket")
         assert int(view.scroll_offset.y) == 8  # first change, 2 lines of context
-        await pilot.press("4", "right_square_bracket")
+        await pilot.press("right_square_bracket")
         assert int(view.scroll_offset.y) == 148
         await pilot.press("left_square_bracket")
         assert int(view.scroll_offset.y) == 8

@@ -62,7 +62,7 @@ HINTS = {
     "Stash": "Pop: p | Drop: d",
     "changes": "Stage / unstage: space | Commit: c | Stash: s | Discard: d | Discard all: D",
     "graph": "Expand: enter | Checkout: s | Revert: r | Copy hash: c | Open on web: o | {mode}: t",
-    "view": "Side by side / Inline: v | Scroll: ↑↓ | Next / prev change: ] [ | Edit in vim: e | Back: esc",
+    "view": "Side by side / Inline: v | Next / prev change: ] [ | Unchanged: z | Whitespace: i | Wrap: w | Vim: e | Back: esc",
     "modal": "Confirm: enter | Cancel: esc",
     "confirm": "Choose: ←→ | Press: enter | Cancel: esc",
 }
@@ -703,15 +703,15 @@ class GitpaneApp(App[None]):
     def _load_source(self, src: Source, repo: Path, gen: int) -> None:
         worker = get_current_worker()
         loaded = load(repo, src)
-        rows = prepare(loaded)
+        prep = prepare(loaded, src.path, self.view.ignore_ws)
         title = f"{src.orig} → {src.path}" if src.orig and src.orig != src.path else src.path
         if not worker.is_cancelled:
-            self.call_from_thread(self._show_loaded, title, loaded, rows, gen)
+            self.call_from_thread(self._show_loaded, title, loaded, prep, src.path, gen)
 
-    def _show_loaded(self, title: str, loaded: Any, rows: Any, gen: int) -> None:
+    def _show_loaded(self, title: str, loaded: Any, prep: Any, path: str, gen: int) -> None:
         if gen != self.view_gen:
             return  # [4] has moved on to something else since this was requested
-        self.view.show_diff(title, loaded, rows)
+        self.view.show_diff(title, loaded, prep, path)
         self.update_titles()
 
     # --------------------------------------------------------------- dialogs
