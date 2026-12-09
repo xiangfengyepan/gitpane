@@ -14,6 +14,7 @@ from textual import work
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 from textual.worker import get_current_worker
@@ -767,13 +768,14 @@ class GitpaneApp(App[None]):
 
     def show_source(self, src: Source) -> None:
         self.source = src
-        self._load_source(src, self.active, self.view_gen)
+        self._load_source(src, self.active, self.view_gen, self.view.ignore_ws)
 
     @work(thread=True, exclusive=True, group="view")
-    def _load_source(self, src: Source, repo: Path, gen: int) -> None:
+    def _load_source(self, src: Source, repo: Path, gen: int, ignore_ws: bool) -> None:
+        # No widget lookups in here: the thread may still run while the app shuts down.
         worker = get_current_worker()
         loaded = load(repo, src)
-        prep = prepare(loaded, src.path, self.view.ignore_ws)
+        prep = prepare(loaded, src.path, ignore_ws)
         title = f"{src.orig} → {src.path}" if src.orig and src.orig != src.path else src.path
         if not worker.is_cancelled:
             self.call_from_thread(self._show_loaded, title, loaded, prep, src.path, gen)
@@ -781,7 +783,11 @@ class GitpaneApp(App[None]):
     def _show_loaded(self, title: str, loaded: Any, prep: Any, path: str, gen: int) -> None:
         if gen != self.view_gen:
             return  # [4] has moved on to something else since this was requested
-        self.view.show_diff(title, loaded, prep, path)
+        try:
+            view = self.view
+        except NoMatches:
+            return  # the app is closing: its widgets are already gone
+        view.show_diff(title, loaded, prep, path)
         self.update_titles()
 
     # --------------------------------------------------------------- dialogs

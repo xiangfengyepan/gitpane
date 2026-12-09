@@ -190,6 +190,7 @@ class DiffView(ScrollView, can_focus=True):
         self._hit_row: int | None = None
         self._drag: str | None = None
         self._hover_div = False
+        self._version = 0  # bumped by every _rebuild, so the change map knows when to redo itself
         self._ruler_key: tuple[Any, ...] = ()
         self._ruler: tuple[list[bool], list[bool]] = ([], [])
 
@@ -320,6 +321,7 @@ class DiffView(ScrollView, can_focus=True):
                     parts = len(breaks(text or "", tw_new))
             vlines += [(idx, p) for p in range(parts)]
         self.vlines, self._row_vl, self._changes = vlines, row_vl, changes
+        self._version += 1
         self._max = (
             max((cell_len(r.old) for r in rows if r.old), default=0),
             max((cell_len(r.new) for r in rows if r.new), default=0),
@@ -799,7 +801,7 @@ class DiffView(ScrollView, can_focus=True):
 
     def _ruler_marks(self, h: int) -> tuple[list[bool], list[bool]]:
         """Which screen rows of the change map show removed (red) and added (green) lines."""
-        key = (h, id(self.vlines), len(self.vlines), self.mode, self.layout_mode)
+        key = (h, self._version, self.mode, self.layout_mode)
         if key == self._ruler_key and len(self._ruler[0]) == h:
             return self._ruler
         red, green = [False] * h, [False] * h
