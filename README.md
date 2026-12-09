@@ -26,12 +26,20 @@
 ## Install
 
 ```sh
-uv tool install git+ssh://git@github.com/xiangfengyepan/gitpane.git
+uv tool install git+https://github.com/xiangfengyepan/gitpane.git
 ```
 
 To try it without installing anything:
 
 ```sh
+uvx --from git+https://github.com/xiangfengyepan/gitpane.git gitpane
+```
+
+If you have an SSH key on your GitHub account, you can use SSH instead
+(without a key, GitHub refuses SSH even for a public repository):
+
+```sh
+uv tool install git+ssh://git@github.com/xiangfengyepan/gitpane.git
 uvx --from git+ssh://git@github.com/xiangfengyepan/gitpane.git gitpane
 ```
 
