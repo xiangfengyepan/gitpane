@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -18,8 +20,8 @@ from textual.worker import get_current_worker
 
 from . import actions as A
 from . import theme
-from .diff import Source, load
-from .gitcli import GitError
+from .diff import Source, load, vimdiff_files
+from .gitcli import GitError, git
 from .graph import GraphLine, LaneLayout
 from .reads import (
     Branch,
@@ -35,6 +37,7 @@ from .reads import (
     read_stash_files,
     read_stashes,
     read_status,
+    read_worktrees,
 )
 from .widgets.dialogs import ConfirmDialog, InputDialog
 from .widgets.panel import Panel
@@ -46,6 +49,9 @@ MIN_WIDTH = 24  # narrowest the left column or [4] may be dragged
 MIN_HEIGHT = 3  # a panel keeps its two borders and one row
 DEFAULT_SIZES = {"left": "36fr", "view": "64fr", "repo": "1.25fr", "changes": "2.1fr", "graph": "2.4fr"}
 EDGE_PANELS = {"v": ("repo", "changes", "graph", "view"), "h1": ("repo", "changes"), "h2": ("changes", "graph")}
+COLLAPSED_HEIGHT = 2  # a collapsed panel keeps its top border (with the title) and bottom border
+MESSAGE_SECONDS = {False: 5.0, True: 10.0}  # how long a message / an error stays on the bottom line
+PANEL_IDS = {1: "repo", 2: "changes", 3: "graph", 4: "view"}
 LOAD_MORE_MARGIN = 20
 TABS = ["Status", "Branches", "Stash"]
 LAYOUT_TABS = {"side": "Side by side", "inline": "Inline"}
@@ -55,9 +61,10 @@ HINTS = {
     "Branches": "Switch: enter | New branch: n | Delete: d | Tabs: ←→",
     "Stash": "Pop: p | Drop: d",
     "changes": "Stage / unstage: space | Commit: c | Stash: s | Discard: d | Discard all: D",
-    "graph": "Expand: enter | Checkout: s | Revert: r | Copy hash: c | {mode}: t",
-    "view": "Side by side / Inline: v | Scroll: ↑↓ | Next / prev change: ] [ | Back: esc",
+    "graph": "Expand: enter | Checkout: s | Revert: r | Copy hash: c | Open on web: o | {mode}: t",
+    "view": "Side by side / Inline: v | Scroll: ↑↓ | Next / prev change: ] [ | Edit in vim: e | Back: esc",
     "modal": "Confirm: enter | Cancel: esc",
+    "confirm": "Choose: ←→ | Press: enter | Cancel: esc",
 }
 PROMPT_WORDS = ("password", "passphrase", "permission denied", "terminal prompts", "authentication", "could not read")
 
@@ -115,6 +122,7 @@ class GraphPanel(Panel):
         Binding("s", "app.checkout_commit", show=False),
         Binding("r", "app.revert", show=False),
         Binding("c", "app.copy_hash", show=False),
+        Binding("o", "app.open_commit", show=False),
         Binding("t", "app.toggle_tree", show=False),
     ]
 
@@ -128,8 +136,12 @@ class GitpaneApp(App[None]):
         Binding("2", "focus_panel(2)", show=False),
         Binding("3", "focus_panel(3)", show=False),
         Binding("4", "focus_panel(4)", show=False),
+        # Few terminals send ctrl+digit (Windows Terminal keeps it for its tabs): f1-f4 always work.
+        *(Binding(f"ctrl+{n},f{n}", f"collapse_panel({n})", show=False) for n in range(1, 5)),
         Binding("q", "quit_panel", show=False),
-        Binding("ctrl+c", "quit_now", show=False, priority=True),
+        Binding("slash", "search", show=False),
+        Binding("colon", "command", show=False),
+        Binding("R", "refresh", show=False),
     ]
 
     def __init__(self, repos: list[Path]) -> None:
@@ -138,6 +150,7 @@ class GitpaneApp(App[None]):
         self.active: Path = repos[0]
         self.statuses: dict[Path, RepoStatus | None] = {}
         self.branches: list[Branch] = []
+        self.worktrees: dict[str, Path] = {}  # local branch -> the worktree folder that has it
         self.stashes: list[Stash] = []
         self.stash_files: dict[str, list[FileEntry]] = {}
         self.commits: list[Commit] = []
@@ -146,6 +159,7 @@ class GitpaneApp(App[None]):
         self.graph_line: dict[str, GraphLine] = {}
         self.graph_after: dict[str, GraphLine] = {}
         self.expanded: set[str] = set()
+        self.folded: set[str] = set()  # "<hash>:<dir>" folders folded in the graph's tree view
         self.commit_files: dict[str, list[FileEntry]] = {}
         self.tree_mode = False
         self.tab = "Status"
@@ -156,6 +170,12 @@ class GitpaneApp(App[None]):
         self.message_text = ""
         self.view_gen = 0  # bumped whenever [4] is asked to show something new
         self._start: dict[str, int] = {}
+        self.collapsed: set[str] = set()
+        self.source: Source | None = None  # the file diff [4] shows, if any
+        self.search_text = ""
+        self.last_command = ""
+        self.command_output = False  # [4] shows the output of a `:` command
+        self._message_timer: Any = None
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -198,6 +218,9 @@ class GitpaneApp(App[None]):
         msg = self.query_one("#message", Static)
         msg.update(Text(text))
         msg.set_class(error, "error")
+        if self._message_timer is not None:
+            self._message_timer.stop()
+        self._message_timer = self.set_timer(MESSAGE_SECONDS[error], lambda: self.say("") if text else None)
 
     def update_titles(self) -> None:
         self.query_one("#repo", Panel).set_title(TABS, self.tab)
@@ -212,7 +235,7 @@ class GitpaneApp(App[None]):
         focused = self.focused
         fid = focused.id if focused is not None else None
         if isinstance(self.screen, ModalScreen):
-            hint = HINTS["modal"]
+            hint = HINTS["confirm" if isinstance(self.screen, ConfirmDialog) else "modal"]
         elif fid == "repo-list":
             hint = HINTS[self.tab]
         elif fid == "changes-list":
@@ -241,11 +264,16 @@ class GitpaneApp(App[None]):
         worker = get_current_worker()
         active = self.active
         statuses = dict(self.statuses)
-        statuses[active] = self._read_status(active)
         snap: dict[str, Any] = {}
+        try:
+            statuses[active] = read_status(active)
+        except (GitError, OSError) as e:
+            statuses[active] = None
+            snap["status_error"] = f"Couldn't read the status: {getattr(e, 'message', e)}"
         try:
             count = max(PAGE, len(self.commits)) if self.loaded_once else PAGE
             snap["branches"] = read_branches(active)
+            snap["worktrees"] = read_worktrees(active)
             snap["stashes"] = read_stashes(active)
             snap["commits"] = read_log(active, 0, count)
             snap["count"] = count
@@ -267,12 +295,16 @@ class GitpaneApp(App[None]):
         if active != self.active:
             return  # a newer reload for the repo now selected is on its way
         self.statuses = statuses
+        if "status_error" in snap:
+            self.say(snap["status_error"], error=True)
         if "error" in snap:
             self.say(snap["error"], error=True)
             self.branches, self.stashes, commits = [], [], []
+            self.worktrees = {}
             self.graph_more = False
         else:
             self.branches = snap["branches"]
+            self.worktrees = snap["worktrees"]
             self.stashes = snap["stashes"]
             commits = snap["commits"]
             self.graph_more = len(commits) >= snap["count"]
@@ -366,6 +398,8 @@ class GitpaneApp(App[None]):
                         right = "upstream gone"
                     else:
                         right = "✓" if st and st.upstream and not (st.ahead or st.behind) else ""
+                elif b.name in self.worktrees:
+                    right = "worktree"
                 else:
                     right = "" if b.upstream else "local only"
                 items.append(Item(f"b:{b.remote}:{b.name}", left, Text(right, style=gray), b))
@@ -413,7 +447,8 @@ class GitpaneApp(App[None]):
         cur = rl.current
         if cur is None or cur.id.startswith("st:") or cur.id == "hdr:stash":
             keep = next((it.id for it in items if not it.id.startswith("hdr:")), None)
-        rl.set_items(items, keep=keep, empty=f"No changes in {name}. Working tree clean.")
+        empty = f"No changes in {name}. Working tree clean." if self.status else f"Couldn't read the status of {name}."
+        rl.set_items(items, keep=keep, empty=empty)
 
     def _commit_row(self, c: Commit) -> Item:
         left = _lanes(self.graph_line[c.hash])
@@ -448,14 +483,18 @@ class GitpaneApp(App[None]):
             seen: set[str] = set()
             for f in sorted(files, key=lambda f: _tree_key(f.path)):
                 parts = f.path.split("/")
+                hidden = False  # inside a folded folder
                 for depth in range(len(parts) - 1):
                     d = "/".join(parts[: depth + 1])
-                    if d in seen:
-                        continue
+                    folded = f"{c.hash}:{d}" in self.folded
+                    if d not in seen and not hidden:
+                        left = _lanes(after) + Text(pad + "   " + "  " * depth)
+                        left.append(f"{'▸' if folded else '▾'} {parts[depth]}", style=Style(color=theme.BLUE))
+                        items.append(Item(f"d:{c.hash}:{d}", left, Text(), ("dir", c, d)))
                     seen.add(d)
-                    left = _lanes(after) + Text(pad + "   " + "  " * depth)
-                    left.append(f"▾ {parts[depth]}", style=Style(color=theme.BLUE))
-                    items.append(Item(f"d:{c.hash}:{d}", left, Text(), None, False))
+                    hidden = hidden or folded
+                if hidden:
+                    continue
                 left = _lanes(after) + Text(pad + "   " + "  " * (len(parts) - 1) + parts[-1])
                 items.append(Item(f"f:{c.hash}:{f.path}", left, _letter(f.code), ("file", c, f)))
         rl.set_items(items, empty="No commits yet.")
@@ -499,6 +538,7 @@ class GitpaneApp(App[None]):
         self.active = repo
         self.branches, self.stashes, self.stash_files = [], [], {}
         self.expanded.clear()
+        self.folded.clear()
         self.commit_files.clear()
         self._layout_graph([])
         self.graph_more = False
@@ -511,7 +551,7 @@ class GitpaneApp(App[None]):
 
     def on_row_list_clicked(self, event: RowList.Clicked) -> None:
         data = event.item.data
-        if event.rowlist.id == "graph-list" and isinstance(data, tuple) and data[0] == "commit":
+        if event.rowlist.id == "graph-list" and isinstance(data, tuple) and data[0] in ("commit", "dir"):
             self.action_expand()
 
     def on_row_list_scrolled(self, event: RowList.Scrolled) -> None:
@@ -598,7 +638,9 @@ class GitpaneApp(App[None]):
             if wid in ("left", "view"):
                 node.styles.width = size
             else:
-                node.styles.height = size
+                node.styles.height = COLLAPSED_HEIGHT if wid in self.collapsed else size
+        # [4] collapses sideways: hidden, so the left column takes the whole width.
+        self.query_one("#view").display = "view" not in self.collapsed
 
     def on_resize(self, event: Any) -> None:
         """Keep dragged sizes inside a smaller terminal."""
@@ -617,7 +659,12 @@ class GitpaneApp(App[None]):
 
     # ------------------------------------------------------------------ view
     def update_view(self) -> None:
+        if self.command_output:
+            if self.view.has_focus:
+                return  # keep a command's output (a reload must not replace it) until [4] is left
+            self.command_output = False
         self.view_gen += 1
+        self.source = None
         view = self.view
         item = self.rows(self.owner).current
         data = item.data if item else None
@@ -649,6 +696,7 @@ class GitpaneApp(App[None]):
         self.update_titles()
 
     def show_source(self, src: Source) -> None:
+        self.source = src
         self._load_source(src, self.active, self.view_gen)
 
     @work(thread=True, exclusive=True, group="view")
@@ -673,9 +721,9 @@ class GitpaneApp(App[None]):
         self.update_keys()
         return bool(result)
 
-    async def ask(self, title: str, placeholder: str, ok: str = "OK") -> str | None:
+    async def ask(self, title: str, placeholder: str, ok: str = "OK", value: str = "") -> str | None:
         self.call_after_refresh(self.update_keys)
-        result = await self.push_screen_wait(InputDialog(title, placeholder, ok))
+        result = await self.push_screen_wait(InputDialog(title, placeholder, ok, value))
         self.update_keys()
         return result
 
@@ -697,11 +745,19 @@ class GitpaneApp(App[None]):
     async def _run_prompting(self, repo: Path, actions: list[A.Action]) -> str:
         try:
             last = ""
+            error: Exception | None = None
             with self.suspend():
-                for action in actions:
-                    code, last = A.run_in_terminal(repo, action)
-                    if code != 0:
-                        raise GitError(last or f"git {' '.join(action.args)} failed")
+                # Never raise out of suspend(): Textual skips resuming the app when its block raises.
+                try:
+                    for action in actions:
+                        code, last = A.run_in_terminal(repo, action)
+                        if code != 0:
+                            raise GitError(last or f"git {' '.join(action.args)} failed")
+                except (Exception, KeyboardInterrupt) as e:
+                    error = e if isinstance(e, Exception) else GitError("Interrupted")
+                    A.wait_key(getattr(error, "message", "") or str(error) or type(error).__name__)
+            if error:
+                raise error
             return last
         except SuspendNotSupported:
             try:
@@ -716,18 +772,71 @@ class GitpaneApp(App[None]):
 
     # ---------------------------------------------------------- app actions
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if isinstance(self.screen, ModalScreen) and action in ("focus_panel", "quit_panel"):
+        if isinstance(self.screen, ModalScreen) and action in ("focus_panel", "quit_panel", "collapse_panel", "search", "command"):
             return False
         return True
 
     def action_focus_panel(self, n: int) -> None:
         self.query_one({1: "#repo-list", 2: "#changes-list", 3: "#graph-list", 4: "#diff"}[n]).focus()
 
+    def action_collapse_panel(self, n: int) -> None:
+        pid = PANEL_IDS[n]
+        self.collapsed ^= {pid}
+        self.reset_sizes()  # shortcut: dragged sizes go back to the defaults; keep them if that annoys
+        if pid == "view" and pid in self.collapsed and self.view.has_focus:
+            self.query_one(f"#{self.back_to}", RowList).focus()
+
+    def action_search(self) -> None:
+        target = self.focused
+        if isinstance(target, (RowList, DiffView)):
+            self.start(self._search(target))
+
+    async def _search(self, target: RowList | DiffView) -> None:
+        # Opens with the last search filled in, so `/` then enter finds the next match.
+        query = await self.ask("Search", "Text to find", "Find", self.search_text)
+        target.focus()
+        if not query:
+            return
+        self.search_text = query
+        if target.find(query):
+            self.say(f"Found: {query}")
+        else:
+            self.say(f"No match for: {query}", error=True)
+
+    def action_refresh(self) -> None:
+        # Re-read everything from git, e.g. after editing .gitignore or .git/info/exclude outside.
+        self.stash_files.clear()
+        self.reload()
+        self.update_view()
+        self.say(f"Refreshed {self.name_of(self.active)}")
+
+    def action_command(self) -> None:
+        self.start(self._command())
+
+    async def _command(self) -> None:
+        repo = self.active
+        command = await self.ask(f"Run in {self.name_of(repo)}", "A command, e.g. git log --oneline -20", "Run", self.last_command)
+        if not command:
+            return
+        self.last_command = command
+        self.say(f"Running: {command}")
+        code, out = await asyncio.to_thread(A.run_shell, repo, command)
+        status = f"timed out after {A.SHELL_TIMEOUT} s" if code is None else f"exit code {code}"
+        self.view_gen += 1  # a diff still loading must not replace the output
+        self.source = None
+        self.command_output = True
+        self.view.show_text(f"$ {command}", f"{out.rstrip()}\n\n[{status}]")
+        self.view.focus()
+        self.update_titles()
+        self.say(f"{command}: {status}", error=code != 0)
+        self.reload()  # the command may have changed the repo
+
     def action_quit_panel(self) -> None:
         self.exit()
 
-    def action_quit_now(self) -> None:
-        self.exit()
+    def action_help_quit(self) -> None:
+        # Textual binds ctrl+c here; it must not quit (people press it to copy or to stop git).
+        self.say("To quit, press q")
 
     def set_tab(self, tab: str) -> None:
         if tab == self.tab:
@@ -770,7 +879,22 @@ class GitpaneApp(App[None]):
             self.say(f"Already on {b.name}")
             return
         locals_ = {x.name for x in self.branches if not x.remote}
+        local = b.short if b.remote else b.name
+        if not (b.current and not b.remote) and local in self.worktrees:
+            # git refuses to check a branch out twice: open the worktree that has it instead.
+            self.open_worktree(self.worktrees[local])
+            return
         self.start(self.run_actions(A.switch(b, locals_), f"Switched to {b.short}"))
+
+    def open_worktree(self, path: Path) -> None:
+        repo = next((r for r in self.repos if r.resolve() == path), None)
+        if repo is None:
+            repo = path
+            self.repos.append(repo)
+        self.switch_repo(repo)  # before set_tab: its list rebuild must already keep the new repo selected
+        self.set_tab("Status")
+        self.rebuild_repo()
+        self.say(f"$ cd {repo}")
 
     def action_new_branch(self) -> None:
         if self.tab != "Branches":
@@ -849,9 +973,9 @@ class GitpaneApp(App[None]):
         staged = [c for c in st.changes if c.staged]
         unstaged = [c for c in st.changes if c.unstaged]
         if data == ("group", "S"):
-            acts, done = A.unstage(staged, st.unborn), f"Unstaged {len(staged)} files"
+            acts, done = A.unstage_all(st.unborn), f"Unstaged {len(staged)} files"
         elif data == ("group", "U"):
-            acts, done = A.stage(unstaged), f"Staged {len(unstaged)} files"
+            acts, done = A.stage_all(), f"Staged {len(unstaged)} files"
         elif data[0] == "S":
             acts, done = A.unstage([data[1]], st.unborn), f"Unstaged {data[1].path}"
         else:
@@ -897,6 +1021,9 @@ class GitpaneApp(App[None]):
             return
         c: FileChange = data[1]
         staged = data[0] == "S"
+        if c.unstaged == "U" and c.path.endswith("/"):  # with -uall only a nested repository shows as dir/
+            self.say(f"{c.path} is another git repository; gitpane does not delete it", error=True)
+            return
         if staged:
             body = f"All changes to {c.path}, staged and not, are thrown away."
             if c.staged == "A":
@@ -937,6 +1064,10 @@ class GitpaneApp(App[None]):
 
     def action_expand(self) -> None:
         item = self.rows("graph").current
+        if item and isinstance(item.data, tuple) and item.data[0] == "dir":
+            self.folded ^= {f"{item.data[1].hash}:{item.data[2]}"}
+            self.rebuild_graph()
+            return
         if not item or not isinstance(item.data, tuple) or item.data[0] != "commit":
             return
         c: Commit = item.data[1]
@@ -983,6 +1114,50 @@ class GitpaneApp(App[None]):
                 await self.run_actions(A.revert(c.hash, len(c.parents) > 1), f"Reverted {c.hash[:7]}")
 
         self.start(flow())
+
+    def action_open_commit(self) -> None:
+        c = self._commit()
+        if c is None:
+            return
+        try:
+            remotes = git(self.active, "remote").split()
+            remote = "origin" if "origin" in remotes else (remotes[0] if remotes else None)
+            url = A.commit_url(git(self.active, "remote", "get-url", remote).strip(), c.hash) if remote else None
+        except GitError as e:
+            self.say(e.message, error=True)
+            return
+        if url is None:
+            self.say("No web remote to open this commit on", error=True)
+            return
+        self.open_url(url)
+        self.say(f"Opened {url}")
+
+    def action_edit_in_vim(self) -> None:
+        if self.source is None:
+            self.say("Pick a file to open in vim")
+            return
+        self.start(self._vimdiff(self.source, self.active))
+
+    async def _vimdiff(self, src: Source, repo: Path) -> None:
+        vim = A.find_vim()
+        if vim is None:
+            self.say("vim not found; install it or add it to PATH", error=True)
+            return
+        error = ""
+        with tempfile.TemporaryDirectory(prefix="gitpane-", ignore_cleanup_errors=True) as tmp:
+            old, new = await asyncio.to_thread(vimdiff_files, repo, src, Path(tmp))
+            try:
+                with self.suspend():
+                    try:  # never raise out of suspend(): Textual would not resume the app
+                        subprocess.run([vim, "-d", str(old), str(new), "-c", "wincmd l"])
+                    except OSError as e:
+                        error = str(e)
+                        A.wait_key(error)
+            except SuspendNotSupported:
+                error = "vim needs a real terminal"
+        if error:
+            self.say(error, error=True)
+        self.reload()
 
     def action_copy_hash(self) -> None:
         c = self._commit()

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from conftest import commit, init, sh, write
 
+from gitpane import actions as A
+from gitpane import app as app_module
 from gitpane.app import GitpaneApp
 from gitpane.reads import read_branches, read_status
 from gitpane.widgets.dialogs import ConfirmDialog, InputDialog
@@ -258,6 +262,26 @@ async def test_git_refusal_shown(repos):
         assert read_status(a).branch == "feature"
 
 
+async def test_failed_prompting_command_waits_for_key_then_returns(repos, monkeypatch):
+    events: list[str] = []
+
+    @contextmanager
+    def textual_like_suspend(self):  # like Textual's: resumes only if the block does not raise
+        events.append("suspend")
+        yield
+        events.append("resume")
+
+    monkeypatch.setattr(GitpaneApp, "suspend", textual_like_suspend)
+    monkeypatch.setattr(A, "wait_key", lambda message: events.append("key"))
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await app.run_actions([A.Action(["pull"], prompts=True)], "Pulled")  # no upstream: fails
+        assert events == ["suspend", "key", "resume"]
+        msg = app.query_one("#message")
+        assert msg.has_class("error") and app.message_text != "Pulled"
+
+
 async def test_graph_badges_expand_tree_copy(repos):
     a, _ = repos
     app = GitpaneApp(list(repos))
@@ -296,6 +320,24 @@ async def test_graph_tree_dirs(repos):
         await settle(pilot, app)
         got = [i for i in ids(app, "graph") if i.startswith(("d:", "f:"))]
         assert got == [f"d:{feature.hash}:src", f"f:{feature.hash}:src/feat.py"]
+
+
+async def test_graph_tree_folders_fold(make_repo):
+    repo = make_repo()
+    h = commit(repo, {"src/a/one.py": "1\n", "src/two.py": "2\n", "top.txt": "t\n"})
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("3", "enter", "t")
+        await settle(pilot, app)
+        tree = [f"d:{h}:src", f"d:{h}:src/a", f"f:{h}:src/a/one.py", f"f:{h}:src/two.py", f"f:{h}:top.txt"]
+        assert ids(app, "graph")[1:] == tree
+        app.rows("graph").select(1)  # the src folder
+        await pilot.press("enter")
+        assert ids(app, "graph")[1:] == [f"d:{h}:src", f"f:{h}:top.txt"]
+        assert "▸ src" in app.rows("graph").current.left.plain
+        await pilot.press("enter")
+        assert ids(app, "graph")[1:] == tree
 
 
 async def test_checkout_commit_detaches(repos):
@@ -542,3 +584,183 @@ async def test_arrows_switch_tabs_when_branch_list_scrolls(repos):
         await pilot.press("left")
         await settle(pilot, app)
         assert app.tab == "Branches"
+
+
+async def test_confirm_dialog_arrows_then_enter(repos):
+    a, _ = repos
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("down", "d")
+        await pilot.pause()
+        assert app.focused.id == "ok"
+        await pilot.press("left")
+        assert app.focused.id == "no"
+        await pilot.press("enter")  # presses Cancel
+        await settle(pilot, app, flows=True)
+        assert not isinstance(app.screen, ConfirmDialog)
+        assert (a / "src/app.py").read_text() == "1\nTWO\n3\n"
+        await pilot.press("d")
+        await pilot.pause()
+        await pilot.press("left", "right", "enter")  # back to the confirm button
+        await settle(pilot, app, flows=True)
+        assert (a / "src/app.py").read_text() == "1\n2\n3\n"
+
+
+async def test_ctrl_or_f_number_collapses_panel(repos):
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("ctrl+2")
+        await pilot.pause()
+        assert app.query_one("#changes").outer_size.height == 2
+        await pilot.press("f2")
+        await pilot.pause()
+        assert app.query_one("#changes").outer_size.height > 2
+        await pilot.press("4", "f4")
+        await pilot.pause()
+        assert not app.query_one("#view").display
+        assert app.query_one("#left").outer_size.width == SIZE[0]
+        assert app.focused.id == "changes-list"
+        await pilot.press("f4")
+        await pilot.pause()
+        assert app.query_one("#view").display
+
+
+async def test_search_in_lists_and_view(repos):
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("3", "slash")
+        await pilot.pause()
+        assert isinstance(app.screen, InputDialog)
+        await pilot.press(*"README", "enter")
+        await settle(pilot, app, flows=True)
+        assert "readme" in app.rows("graph").current.left.plain.lower()
+        await pilot.press("slash", "enter")  # last search is filled in: finds the next match
+        await settle(pilot, app, flows=True)
+        await pilot.press("slash", *"no such text", "enter")
+        await settle(pilot, app, flows=True)
+        assert app.message_text == "No match for: no such text"
+        await pilot.press("2", "down")
+        await settle(pilot, app)
+        await pilot.press("4", "slash", *"two", "enter")
+        await settle(pilot, app, flows=True)
+        assert app.view.hit is not None and app.message_text == "Found: two"
+
+
+async def test_open_commit_on_web(repos, monkeypatch):
+    a, _ = repos
+    opened: list[str] = []
+    app = GitpaneApp(list(repos))
+    monkeypatch.setattr(app, "open_url", lambda url, **kw: opened.append(url))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("3", "o")
+        assert opened == [] and app.message_text == "No web remote to open this commit on"
+        sh(a, "remote", "add", "origin", "git@github.com:owner/alpha.git")
+        await pilot.press("o")
+        head = sh(a, "rev-parse", "HEAD").strip()
+        assert opened == [f"https://github.com/owner/alpha/commit/{head}"]
+
+
+async def test_edit_in_vimdiff(repos, monkeypatch):
+    a, _ = repos
+    ran: list[list[str]] = []
+
+    @contextmanager
+    def suspend(self):
+        yield
+
+    real_run = app_module.subprocess.run
+
+    def fake_run(args, **kw):
+        if args[0] != "vim":
+            return real_run(args, **kw)
+        ran.append(args)
+        old = Path(args[2])
+        assert old.read_text() == "1\n2\n3\n" and not os.access(old, os.W_OK)  # index copy, read-only
+
+    monkeypatch.setattr(GitpaneApp, "suspend", suspend)
+    monkeypatch.setattr(A, "find_vim", lambda: "vim")
+    monkeypatch.setattr(app_module.subprocess, "run", fake_run)
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("down")
+        await settle(pilot, app)
+        await pilot.press("4", "e")
+        await settle(pilot, app, flows=True)
+        assert len(ran) == 1 and ran[0][:2] == ["vim", "-d"]
+        assert Path(ran[0][3]) == a / "src/app.py"  # the right side is the real, editable file
+
+
+async def test_message_clears_after_a_while(repos, monkeypatch):
+    monkeypatch.setitem(app_module.MESSAGE_SECONDS, True, 0.2)
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        app.say("boom", error=True)
+        assert app.message_text == "boom"
+        await pilot.pause(0.5)
+        assert app.message_text == "" and not app.query_one("#message").has_class("error")
+
+
+async def test_shift_r_refreshes_after_outside_change(repos):
+    a, _ = repos
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        assert any(i.endswith("new.txt") for i in ids(app, "changes"))
+        (a / ".git" / "info").mkdir(exist_ok=True)
+        (a / ".git" / "info" / "exclude").write_text("new.txt\n")
+        await pilot.press("R")
+        await settle(pilot, app)
+        assert not any(i.endswith("new.txt") for i in ids(app, "changes"))
+        assert app.message_text == "Refreshed alpha"
+
+
+async def test_ctrl_c_does_not_quit(repos):
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert app.is_running and app.message_text == "To quit, press q"
+
+
+async def test_colon_runs_a_command_into_view(repos):
+    a, _ = repos
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("colon")
+        await pilot.pause()
+        assert isinstance(app.screen, InputDialog)
+        await pilot.press(*"git tag", "enter")
+        await settle(pilot, app, flows=True)
+        await settle(pilot, app)  # the reload after the command must not replace its output
+        assert app.focused.id == "diff" and app.view.title == "$ git tag"
+        assert app.view.text_lines[0] == "v1" and "[exit code 0]" in app.view.text_lines
+        await pilot.press("escape")
+        await settle(pilot, app)
+        assert app.focused.id == "changes-list" and app.view.title != "$ git tag"
+
+
+async def test_switch_to_branch_of_another_worktree_opens_it(repos, tmp_path):
+    a, _ = repos
+    wt = tmp_path / "alpha-feature"
+    sh(a, "worktree", "add", "-q", str(wt), "feature")
+    app = GitpaneApp(list(repos))
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("1", "right")
+        await settle(pilot, app)
+        rl = app.rows("repo")
+        rl.select(ids(app, "repo").index("b:False:feature"))
+        assert rl.current.right.plain == "worktree"
+        await pilot.press("enter")
+        await settle(pilot, app, flows=True)
+        assert app.active == wt.resolve() and wt.resolve() in app.repos
+        assert app.tab == "Status" and app.message_text == f"$ cd {wt.resolve()}"
+        assert read_status(wt).branch == "feature" and read_status(a).branch == "main"

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -53,6 +55,17 @@ def unstage(changes: list[FileChange], unborn: bool) -> list[Action]:
     if unborn:
         return [Action([LIT, "rm", "-q", "--cached", "-r", "--", *_paths(changes)])]
     return [Action([LIT, "restore", "--staged", "--", *_paths(changes)])]
+
+
+def stage_all() -> list[Action]:
+    # No path list: thousands of files would overflow the OS command line.
+    return [Action(["add", "-A"])]
+
+
+def unstage_all(unborn: bool) -> list[Action]:
+    if unborn:
+        return [Action(["rm", "-q", "--cached", "-r", "."])]
+    return [Action(["reset", "-q"])]
 
 
 def discard(change: FileChange, staged_entry: bool) -> list[Action]:
@@ -127,6 +140,8 @@ def fetch() -> list[Action]:
 def sync(status: RepoStatus) -> list[Action]:
     if status.detached:
         raise Refused("Sync needs a branch (HEAD is detached)")
+    if not status.upstream:
+        raise Refused(f"{status.branch} has no upstream yet; publish it once with git push -u origin {status.branch}")
     return [Action(["pull"], prompts=True), Action(["push"], prompts=True)]
 
 
@@ -146,12 +161,15 @@ def run_in_terminal(repo: Path, action: Action) -> tuple[int, str]:
     """
     term = sys.__stdout__
     print(f"$ {shlex.join(['git', *action.args])}", file=term, flush=True)
-    proc = subprocess.Popen(
-        ["git", "-C", str(repo), *action.args],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=dict(os.environ),
-    )
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(repo), *action.args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=dict(os.environ),
+        )
+    except OSError as e:
+        return 1, f"could not run git: {e}"
     out: list[str] = []
     assert proc.stdout is not None
     for raw in proc.stdout:
@@ -161,6 +179,89 @@ def run_in_terminal(repo: Path, action: Action) -> tuple[int, str]:
     code = proc.wait()
     text = "".join(out)
     return code, (last_line(text) if code == 0 else error_line(text))
+
+
+def find_vim() -> str | None:
+    found = shutil.which("vim")
+    git_exe = shutil.which("git")
+    if not found and git_exe:  # Git for Windows ships vim even when it is not on PATH
+        bundled = Path(git_exe).resolve().parents[1] / "usr" / "bin" / "vim.exe"
+        found = str(bundled) if bundled.exists() else None
+    return found
+
+
+# https://host/owner/repo, ssh://user@host[:port]/owner/repo or user@host:owner/repo (".git" optional)
+REMOTE_RE = re.compile(r"^(?:(?:https?|ssh)://)?(?:[^@/]+@)?([^/:@]+)(?::\d+)?[:/](.+?)(?:\.git)?/?$")
+
+
+def commit_url(remote_url: str, hash: str) -> str | None:
+    """The web page of commit `hash` (GitHub style) for a remote URL; None for a local path."""
+    if "://" not in remote_url and "@" not in remote_url:
+        return None  # a path such as /srv/repo.git or C:/repos/x
+    m = REMOTE_RE.match(remote_url.strip())
+    return f"https://{m[1]}/{m[2]}/commit/{hash}" if m else None
+
+
+SHELL_TIMEOUT = 120  # seconds; the command has no terminal, so one that waits for input would hang
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def shell_args(command: str) -> list[str]:
+    if sys.platform == "win32":
+        ps = shutil.which("pwsh") or shutil.which("powershell")
+        if ps:  # UTF-8 out, so git's own UTF-8 output survives the pipe
+            return [ps, "-NoProfile", "-NonInteractive", "-Command",
+                    f"[Console]::OutputEncoding = [Text.Encoding]::UTF8; {command}"]
+        return ["cmd", "/c", command]
+    return [os.environ.get("SHELL") or "/bin/sh", "-c", command]
+
+
+def run_shell(repo: Path, command: str) -> tuple[int | None, str]:
+    """Run a command line in `repo` without a terminal. Returns the exit code (None if it
+    timed out) and its output, stdout and stderr together, without colour codes."""
+    try:
+        proc = subprocess.run(
+            shell_args(command),
+            cwd=repo,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            timeout=SHELL_TIMEOUT,
+        )
+        code, raw = proc.returncode, proc.stdout
+    except subprocess.TimeoutExpired as e:
+        code, raw = None, e.output or b""
+    except OSError as e:
+        return 1, str(e)
+    text = ANSI_RE.sub("", raw.decode("utf-8", "replace"))
+    # Progress lines redraw themselves with \r: keep what each line ended as.
+    return code, "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
+
+
+def wait_key(message: str) -> None:
+    """Show a failure in the real terminal and wait for one key (call while the app is suspended)."""
+    try:
+        print(f"\nFailed: {message}\nPress any key to return to gitpane...", file=sys.__stdout__, flush=True)
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.getwch()
+            while msvcrt.kbhit():  # drop the rest of a multi-char key (arrows, F-keys)
+                msvcrt.getwch()
+        else:
+            import termios
+            import tty
+
+            fd = sys.__stdin__.fileno()
+            old = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                os.read(fd, 32)  # one read takes a whole escape sequence
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    except Exception:
+        pass  # no terminal to write to or read a key from: don't block
 
 
 __all__ = [

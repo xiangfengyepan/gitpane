@@ -114,6 +114,17 @@ class RowList(ScrollView, can_focus=True):
         if self.cursor != before:
             self.post_message(self.Highlighted(self, self.current))
 
+    def find(self, query: str) -> bool:
+        """Select the next row after the cursor (wrapping) whose text contains `query`, any case."""
+        q, n = query.lower(), len(self.items)
+        for k in range(1, n + 1):
+            i = (self.cursor + k) % n
+            it = self.items[i]
+            if it.selectable and q in f"{it.left.plain} {it.right.plain}".lower():
+                self.select(i)
+                return True
+        return False
+
     def _scroll_into_view(self) -> None:
         h = max(1, self.scrollable_content_region.height)
         top = int(self.scroll_offset.y)

@@ -17,7 +17,7 @@ def write(repo: Path, files: dict[str, str]) -> None:
     for name, text in files.items():
         p = repo / name
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
+        p.write_text(text, newline="")  # exact bytes: no \n -> \r\n on Windows
 
 
 def commit(repo: Path, files: dict[str, str], msg: str = "c") -> str:

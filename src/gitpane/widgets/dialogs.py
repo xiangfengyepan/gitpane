@@ -10,7 +10,12 @@ from textual.widgets import Button, Input, Label
 
 
 class ConfirmDialog(ModalScreen[bool]):
-    BINDINGS = [Binding("escape", "cancel", show=False)]
+    # The two buttons are the only focusables, so left/right just move between them; enter presses.
+    BINDINGS = [
+        Binding("escape", "cancel", show=False),
+        Binding("left", "app.focus_previous", show=False),
+        Binding("right", "app.focus_next", show=False),
+    ]
 
     def __init__(self, title: str, body: str, ok_label: str = "Confirm", danger: bool = False) -> None:
         super().__init__(classes="danger" if danger else "")
@@ -39,16 +44,17 @@ class ConfirmDialog(ModalScreen[bool]):
 class InputDialog(ModalScreen[str | None]):
     BINDINGS = [Binding("escape", "cancel", show=False)]
 
-    def __init__(self, title: str, placeholder: str, ok_label: str = "OK") -> None:
+    def __init__(self, title: str, placeholder: str, ok_label: str = "OK", value: str = "") -> None:
         super().__init__()
         self.title_text = title
         self.placeholder = placeholder
         self.ok_label = ok_label
+        self.value = value
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dlg"):
             yield Label(self.title_text, id="dlg-title")
-            yield Input(placeholder=self.placeholder, id="dlg-input", compact=True)
+            yield Input(self.value, placeholder=self.placeholder, id="dlg-input", compact=True)
             yield Label("", id="dlg-error")
             with Horizontal(id="dlg-buttons"):
                 yield Button("Cancel · esc", id="no", compact=True)
@@ -56,6 +62,7 @@ class InputDialog(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         self.query_one(Input).focus()
+        self.query_one(Input).select_all()  # typing replaces a filled-in value; enter keeps it
 
     def _submit(self) -> None:
         value = self.query_one(Input).value.strip()

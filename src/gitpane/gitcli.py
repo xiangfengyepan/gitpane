@@ -50,12 +50,15 @@ def error_line(text: str) -> str:
 
 
 def git_bytes(repo: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        env=_env(env),
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_env(env),
+        )
+    except OSError as e:  # git missing, or a command line too long for the OS
+        raise GitError(f"could not run git: {e}") from e
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace")
         msg = error_line(err) or error_line(proc.stdout.decode("utf-8", "replace"))

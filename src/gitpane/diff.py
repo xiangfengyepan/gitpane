@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -60,7 +61,10 @@ def _blob(repo: Path, spec: str) -> bytes | None:
 def _file(repo: Path, path: str) -> bytes | None:
     p = repo / path
     try:
-        return p.read_bytes() if p.is_file() else None
+        if not p.is_file():
+            return None
+        with p.open("rb") as f:
+            return f.read(MAX_BYTES + 1)  # enough for _lines to see it is too big; never the whole file
     except OSError:
         return None
 
@@ -98,6 +102,26 @@ def load(repo: Path, src: Source) -> Loaded:
     if BINARY_NOTE in (n1, n2):
         return Loaded([], [], BINARY_NOTE)
     return Loaded(old, new, n1 or n2)
+
+
+def vimdiff_files(repo: Path, src: Source, tmp: Path) -> tuple[Path, Path]:
+    """The two files for `vim -d`: the old side as a read-only copy; the new side is the
+    working file itself (editable), except for commit / stash diffs, where it is a copy too."""
+
+    def copy(side: str, data: bytes | None) -> Path:
+        p = tmp / side / Path(src.path).name  # the real name keeps vim's syntax highlighting
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data or b"")
+        p.chmod(stat.S_IREAD)
+        return p
+
+    if src.kind == "unstaged":
+        return copy("index", _blob(repo, f":{src.path}")), repo / src.path
+    if src.kind == "staged":
+        return copy("HEAD", _blob(repo, f"HEAD:{src.old_path}")), repo / src.path
+    old = _blob(repo, f"{src.old_rev}:{src.old_path}") if src.old_rev else None
+    new = _blob(repo, f"{src.new_rev}:{src.path}") if src.new_rev else None
+    return copy("old", old), copy("new", new)
 
 
 def _opcodes(old: list[str], new: list[str]):

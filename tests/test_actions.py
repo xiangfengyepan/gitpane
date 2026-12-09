@@ -216,3 +216,55 @@ def test_commit_result_line_skips_create_mode(make_repo):
     sh(repo, "add", "b")
     code, last = A.run_in_terminal(repo, A.commit("add b")[0])
     assert code == 0 and "1 file changed" in last and "create mode" not in last
+
+
+@pytest.mark.parametrize(
+    "remote,url",
+    [
+        ("git@github.com:o/r.git", "https://github.com/o/r/commit/h"),
+        ("https://github.com/o/r.git", "https://github.com/o/r/commit/h"),
+        ("https://user:tok@github.com/o/r/", "https://github.com/o/r/commit/h"),
+        ("ssh://git@github.com:22/o/r.git", "https://github.com/o/r/commit/h"),
+        ("C:/repos/r", None),
+        ("/srv/r.git", None),
+    ],
+)
+def test_commit_url(remote, url):
+    assert A.commit_url(remote, "h") == url
+
+
+def test_sync_without_upstream_refused(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    with pytest.raises(A.Refused, match="no upstream"):
+        A.sync(read_status(repo))
+
+
+def test_branch_name_with_line_separator(make_repo):
+    repo = make_repo()
+    commit(repo, {"a": "1\n"})
+    sh(repo, "branch", "odd name")
+    assert "odd name" in [b.name for b in read_branches(repo)]
+
+
+@pytest.mark.parametrize("unborn", [False, True])
+def test_stage_and_unstage_all_without_path_lists(make_repo, unborn):
+    repo = make_repo()
+    if not unborn:
+        commit(repo, {"a": "1\n"})
+    write(repo, {"a": "2\n", "b": "new\n"})
+    A.run_quiet(repo, A.stage_all())
+    assert all(c.staged and not c.unstaged for c in read_status(repo).changes)
+    A.run_quiet(repo, A.unstage_all(unborn))
+    assert all(c.unstaged and not c.staged for c in read_status(repo).changes)
+
+
+def test_missing_git_is_a_git_error(make_repo, monkeypatch):
+    repo = make_repo()
+
+    def no_git(*a, **kw):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(A.subprocess, "run", no_git)
+    with pytest.raises(GitError, match="could not run git"):
+        A.run_quiet(repo, A.fetch())

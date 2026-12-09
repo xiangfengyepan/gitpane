@@ -3,6 +3,8 @@ name = "gitpane"
 version = "0.1.0"
 description = "A VS Code Source Control-style git terminal app"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["textual>=8.2,<9"]
 

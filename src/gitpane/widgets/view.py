@@ -43,6 +43,7 @@ class DiffView(ScrollView, can_focus=True):
         Binding("right_square_bracket", "change(1)", show=False),
         Binding("left_square_bracket", "change(-1)", show=False),
         Binding("v", "toggle_layout", show=False),
+        Binding("e", "app.edit_in_vim", show=False),
         Binding("escape", "back", show=False),
     ]
 
@@ -67,6 +68,7 @@ class DiffView(ScrollView, can_focus=True):
         self._side: list[Row] = []
         self._inline: list[Row] = []
         self.x = 0
+        self.hit: int | None = None  # the screen row of the last search match, shown reversed
 
     # ---- content ----------------------------------------------------------
     @property
@@ -119,6 +121,7 @@ class DiffView(ScrollView, can_focus=True):
 
     def _reset(self, height: int) -> None:
         self.x = 0
+        self.hit = None
         self.virtual_size = Size(0, max(height, 1))
         self.scroll_to(y=0, animate=False, immediate=True)
         self.refresh()
@@ -165,6 +168,26 @@ class DiffView(ScrollView, can_focus=True):
             return
         self.scroll_to(y=max(0, target - CONTEXT), animate=False, immediate=True)
 
+    def find(self, query: str) -> bool:
+        """Scroll to the next line containing `query` (any case, wrapping) and mark it."""
+        offset = 1 if self.mode == "diff" and self.note else 0
+        if self.mode == "text":
+            lines = self.text_lines
+        elif self.mode == "diff":
+            lines = [f"{r.old or ''}\0{r.new or ''}" for r in self.rows]  # \0: no match across sides
+        else:
+            return False
+        q, n = query.lower(), len(lines)
+        start = self.hit - offset if self.hit is not None else int(self.scroll_offset.y) - offset - 1
+        for k in range(1, n + 1):
+            i = (start + k) % n
+            if q in lines[i].lower():
+                self.hit = i + offset
+                self.scroll_to(y=max(0, self.hit - CONTEXT), animate=False, immediate=True)
+                self.refresh()
+                return True
+        return False
+
     def action_toggle_layout(self) -> None:
         self.set_layout("inline" if self.layout_mode == "side" else "side")
 
@@ -200,6 +223,12 @@ class DiffView(ScrollView, can_focus=True):
         return t
 
     def render_line(self, y: int) -> Strip:
+        strip = self._render_row(y)
+        if self.hit is not None and int(self.scroll_offset.y) + y == self.hit:
+            return strip.apply_style(Style(reverse=True))
+        return strip
+
+    def _render_row(self, y: int) -> Strip:
         width = self.scrollable_content_region.width
         row = int(self.scroll_offset.y) + y
         gray = Style(color=theme.GRAY)

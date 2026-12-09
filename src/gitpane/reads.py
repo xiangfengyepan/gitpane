@@ -130,7 +130,9 @@ def read_branches(repo: Path) -> list[Branch]:
     )
     local: list[Branch] = []
     remote: list[Branch] = []
-    for line in out.splitlines():
+    for line in out.split("\n"):  # not splitlines(): ref names may hold U+2028 and the like
+        if not line:
+            continue
         ref, star, up = line.split("\x1f")
         if ref.startswith("refs/heads/"):
             local.append(Branch(ref[11:], False, star == "*", up or None))
@@ -141,6 +143,19 @@ def read_branches(repo: Path) -> list[Branch]:
             rname = next((r for r in remotes if name.startswith(r + "/")), name.split("/")[0])
             remote.append(Branch(name, True, False, None, rname))
     return sorted(local, key=lambda b: b.name) + sorted(remote, key=lambda b: b.name)
+
+
+def read_worktrees(repo: Path) -> dict[str, Path]:
+    """Local branch name -> folder of the worktree that has it checked out (this one included)."""
+    out = git(repo, "worktree", "list", "--porcelain")
+    result: dict[str, Path] = {}
+    path: Path | None = None
+    for line in out.split("\n"):
+        if line.startswith("worktree "):
+            path = Path(line[len("worktree "):])
+        elif line.startswith("branch refs/heads/") and path is not None and path.is_dir():
+            result[line[len("branch refs/heads/"):]] = path.resolve()
+    return result
 
 
 @dataclass(frozen=True)

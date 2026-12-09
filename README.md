@@ -56,7 +56,18 @@ uv tool uninstall gitpane
 gitpane            # in a repository, or in a folder that holds repositories
 ```
 
-`1`–`4` focus a panel and `q` or `Ctrl + C` quits; the bottom line always shows the keys of the focused panel.
+The bottom line always shows the keys of the focused panel. Keys that work everywhere:
+
+| Key | What it does |
+|---|---|
+| `1`–`4` | focus a panel |
+| `Ctrl + 1`–`4` or `F1`–`F4` | collapse a panel to its title, or bring it back (`F1`–`F4` work in every terminal; Windows Terminal keeps `Ctrl + 1`–`9` for its tabs) |
+| `/` | search the focused panel; `/` then `Enter` finds the next match |
+| `:` | run a one-line command in the repository; its output shows in [4] and `Esc` goes back (the last command is filled in; no terminal, so it stops after 2 minutes) |
+| `R` | refresh: read everything from git again, e.g. after editing `.git/info/exclude` |
+| `q` | quit (`Ctrl + C` does not quit) |
+
+These keys are not repeated on the bottom line.
 
 ## Development
 
@@ -64,3 +75,7 @@ gitpane            # in a repository, or in a folder that holds repositories
 uv sync          # create .venv with the dev tools
 uv run pytest    # the test suite (about 25 s)
 ```
+
+## License
+
+[MIT](LICENSE)
