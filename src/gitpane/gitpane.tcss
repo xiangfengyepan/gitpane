@@ -33,5 +33,16 @@ ConfirmDialog.danger #dlg-title { color: #f07178; }
 #dlg-buttons { height: 1; align: right middle; }
 #dlg-buttons Button { margin-left: 2; background: #1a1b26; color: #c0caf5; }
 #dlg-buttons #ok { background: #283457; }
+ChoiceDialog #dlg-buttons Button { min-width: 0; padding: 0 1; }
+ChoiceDialog #dlg-buttons Button:focus { background: #283457; }
 #commit-msg { height: 1; border: none; background: #16161e; margin: 0 1; }
+
+/* The command palette (ctrl+p), in the colours of the dialogs above. */
+CommandPalette { background: #1a1b26 70%; color: #c0caf5; }
+CommandPalette > Vertical { background: #1a1b26; }
+CommandPalette #--input { border: round #7aa2f7; background: #1a1b26; }
+CommandPalette #--input Input { background: #16161e; }
+CommandPalette #--results { background: #1a1b26; border: round #7aa2f7; border-top: none; }
+CommandPalette CommandList > .option-list--option-highlighted { background: #283457; }
+CommandPalette > .command-palette--help-text { color: #6b6b78; }
 #dlg-buttons Button:focus { text-style: bold; color: #9ece6a; }

@@ -20,6 +20,7 @@ from textual.worker import get_current_worker
 
 from . import actions as A
 from . import theme
+from .commands import GitpaneCommands
 from .diff import Source, load, vimdiff_files
 from .gitcli import GitError, git
 from .graph import GraphLine, LaneLayout
@@ -177,7 +178,7 @@ class GraphPanel(Panel):
 class GitpaneApp(App[None]):
     CSS_PATH = "gitpane.tcss"
     TITLE = "gitpane"
-    ENABLE_COMMAND_PALETTE = False
+    COMMANDS = {GitpaneCommands}  # only gitpane's own: no theme switching or screenshots
     BINDINGS = [
         Binding("1", "focus_panel(1)", show=False),
         Binding("2", "focus_panel(2)", show=False),
@@ -923,9 +924,10 @@ class GitpaneApp(App[None]):
         self.set_tab(TABS[(TABS.index(self.tab) + step) % len(TABS)])
 
     # [1] Repository
-    def action_sync(self) -> None:
+    # `anywhere`: run from the command palette, whatever [1] shows (the keys only act in their tab).
+    def action_sync(self, anywhere: bool = False) -> None:
         st = self.status
-        if self.tab != "Status" or st is None:
+        if (self.tab != "Status" and not anywhere) or st is None:
             return
         try:
             acts = A.sync(st)
@@ -934,8 +936,8 @@ class GitpaneApp(App[None]):
             return
         self.start(self.run_actions(acts, f"Synced {self.name_of(self.active)}"))
 
-    def action_fetch(self) -> None:
-        if self.tab == "Status":
+    def action_fetch(self, anywhere: bool = False) -> None:
+        if self.tab == "Status" or anywhere:
             self.start(self.run_actions(A.fetch(), f"Fetched {self.name_of(self.active)}"))
 
     def _branch(self) -> Branch | None:
@@ -968,8 +970,8 @@ class GitpaneApp(App[None]):
         self.rebuild_repo()
         self.say(f"$ cd {repo}")
 
-    def action_new_branch(self) -> None:
-        if self.tab != "Branches":
+    def action_new_branch(self, anywhere: bool = False) -> None:
+        if self.tab != "Branches" and not anywhere:
             return
 
         async def flow() -> None:
@@ -1147,8 +1149,13 @@ class GitpaneApp(App[None]):
             return
         staged = [c for c in st.changes if c.staged]
         tracked = [c for c in st.changes if c.unstaged != "U"]
-        body = "What goes into the new stash; it is then removed from the working tree."
-        choices = [("all", "All, untracked included · enter"), ("tracked", "Only tracked"), ("staged", "Only staged")]
+        body = (
+            "What goes into the new stash and leaves the working tree:\n"
+            "All: every change, untracked files included.\n"
+            "Tracked: changes to files git already tracks.\n"
+            "Staged: only the staged changes (git 2.35 or newer)."
+        )
+        choices = [("all", "All · enter"), ("tracked", "Tracked"), ("staged", "Staged")]
 
         async def flow() -> None:
             self.call_after_refresh(self.update_keys)
