@@ -93,8 +93,45 @@ def commit(message: str) -> list[Action]:
     return [Action(["commit", "-m", message], prompts=True)]
 
 
+def commit_push(message: str, status: RepoStatus) -> list[Action]:
+    if status.detached:
+        raise Refused("Commit & push needs a branch (HEAD is detached)")
+    if not status.upstream:
+        raise Refused(f"{status.branch} has no upstream yet; publish it once with git push -u origin {status.branch}")
+    return commit(message) + [Action(["push"], prompts=True)]
+
+
+def amend(message: str | None, body: str = "") -> list[Action]:
+    """Amend the last commit: None keeps its whole message; a new subject keeps the old body."""
+    if message is None:
+        return [Action(["commit", "--amend", "--no-edit"], prompts=True)]
+    return [Action(["commit", "--amend", "-m", message, *(["-m", body] if body else [])], prompts=True)]
+
+
 def stash_all() -> list[Action]:
     return [Action(["stash", "push", "-u"])]
+
+
+def stash_tracked() -> list[Action]:
+    return [Action(["stash", "push"])]
+
+
+def stash_staged() -> list[Action]:
+    return [Action(["stash", "push", "--staged"])]
+
+
+def apply_stash(ref: str) -> list[Action]:
+    return [Action(["stash", "apply", ref])]
+
+
+def git_version(repo: Path) -> tuple[int, ...]:
+    """git's version as numbers, e.g. (2, 43, 0); (0,) if it can't be read."""
+    try:
+        out = git(repo, "version")
+    except GitError:
+        return (0,)
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", out)
+    return tuple(int(g) for g in m.groups() if g) if m else (0,)
 
 
 def pop(ref: str) -> list[Action]:

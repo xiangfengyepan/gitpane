@@ -131,20 +131,21 @@ async def test_commit_refused_then_committed(repos):
     app = GitpaneApp(list(repos))
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, app)
-        await pilot.press("c")
-        assert "Nothing staged" in app.message_text
+        await pilot.press("c")  # the commit box at the top of [2]
+        assert app.focused.id == "commit-msg" and "Commit: enter" in app.keys_text
+        await pilot.press("enter")
+        await settle(pilot, app, flows=True)
+        assert "Write a commit message first" in app.message_text
+        await pilot.press(*"add new", "enter")
+        await settle(pilot, app, flows=True)
+        assert "Nothing staged" in app.message_text and app.commit_input.value == "add new"
         sh(a, "add", "new.txt")
         app.reload()
         await settle(pilot, app)
-        await pilot.press("c")
-        await pilot.pause()
-        assert isinstance(app.screen, InputDialog)
-        await pilot.press("enter")  # empty: refused, stays open
-        await pilot.pause()
-        assert isinstance(app.screen, InputDialog)
-        await pilot.press(*"add new", "enter")
+        await pilot.press("enter")
         await settle(pilot, app, flows=True)
         assert "add new" in sh(a, "log", "-1", "--format=%s")
+        assert app.commit_input.value == "" and app.focused.id == "changes-list"
 
 
 async def test_discard_confirm_cancel_and_ok(repos):
@@ -194,7 +195,7 @@ async def test_stash_then_stash_tab_and_pop(repos):
         assert app.tab == "Stash"
         assert ids(app, "changes")[0] == "hdr:stash"
         assert {i.split(":")[-1] for i in ids(app, "changes")[1:]} == {"new.txt", "src/app.py"}
-        assert "Pop: p | Drop: d" == app.keys_text
+        assert "Pop: p | Apply: a | Drop: d" == app.keys_text
         assert "stash@{0}" in titles(app)["changes"]
         await pilot.press("p")
         await pilot.pause()

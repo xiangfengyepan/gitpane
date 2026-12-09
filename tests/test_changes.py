@@ -53,3 +53,105 @@ async def test_changes_tree_fold_stage_and_discard_folder(make_repo):
         assert (repo / "src/a.py").read_text() == "a\n" and (repo / "top.txt").read_text() == "T\n"
         await pilot.press("t")
         assert titles(app)["changes"] == "[2]─Changes ─ list"
+
+
+def _with_remote(make_repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    sh(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    repo = make_repo()
+    commit(repo, {"a.txt": "a\n"}, "first\n\nBody line one.\nBody line two.")
+    sh(repo, "remote", "add", "origin", str(remote))
+    sh(repo, "push", "-q", "-u", "origin", "main")
+    return repo, remote
+
+
+async def test_typing_in_the_box_does_not_trigger_keys(make_repo):
+    repo = make_repo()
+    commit(repo, {"a.txt": "a\n"})
+    write(repo, {"a.txt": "b\n"})
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("c", *"1q/:Rs d", "escape")
+        assert app.is_running and app.commit_input.value == "1q/:Rs d"
+        assert app.focused.id == "changes-list"
+
+
+async def test_commit_and_push(make_repo, tmp_path):
+    repo, remote = _with_remote(make_repo, tmp_path)
+    write(repo, {"a.txt": "b\n"})
+    sh(repo, "add", "a.txt")
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("C")
+        assert "Commit & push: enter" in app.keys_text
+        await pilot.press(*"second", "enter")
+        await settle(pilot, app, flows=True)
+        assert sh(remote, "log", "-1", "--format=%s").strip() == "second"
+        assert app.commit_mode == "commit"
+
+
+async def test_amend_keeps_body_and_warns_when_pushed(make_repo, tmp_path):
+    repo, _ = _with_remote(make_repo, tmp_path)
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("a")
+        assert app.commit_input.value == "first" and "Amend last commit: enter" in app.keys_text
+        await pilot.press("ctrl+u", *"renamed", "enter")  # ctrl+u clears the line
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmDialog)  # the commit is already on origin/main
+        await pilot.press("escape")
+        await settle(pilot, app, flows=True)
+        assert sh(repo, "log", "-1", "--format=%s").strip() == "first"
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("enter")
+        await settle(pilot, app, flows=True)
+        assert sh(repo, "log", "-1", "--format=%B").strip() == "renamed\n\nBody line one.\nBody line two."
+
+
+async def test_amend_unchanged_subject_keeps_whole_message(make_repo):
+    repo = make_repo()
+    commit(repo, {"a.txt": "a\n"}, "subject\n\nbody")
+    write(repo, {"b.txt": "b\n"})
+    sh(repo, "add", "b.txt")
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("a", "enter")  # not pushed: no confirmation
+        await settle(pilot, app, flows=True)
+        assert sh(repo, "log", "-1", "--format=%B").strip() == "subject\n\nbody"
+        assert "b.txt" in sh(repo, "show", "--name-only", "--format=", "HEAD")
+        assert sh(repo, "rev-list", "--count", "HEAD").strip() == "1"
+
+
+async def test_stash_only_staged_or_tracked_then_apply(make_repo):
+    repo = make_repo()
+    commit(repo, {"a.txt": "a\n", "b.txt": "b\n"})
+    write(repo, {"a.txt": "A\n", "b.txt": "B\n", "u.txt": "u\n"})
+    sh(repo, "add", "a.txt")
+    app = GitpaneApp([repo])
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, app)
+        await pilot.press("s")
+        await pilot.pause()
+        await pilot.press("right", "right", "enter")  # Only staged
+        await settle(pilot, app, flows=True)
+        st = read_status(repo)
+        assert {c.path for c in st.changes} == {"b.txt", "u.txt"}
+        await pilot.press("2", "s")
+        await pilot.pause()
+        await pilot.press("right", "enter")  # Only tracked
+        await settle(pilot, app, flows=True)
+        assert {c.path for c in read_status(repo).changes} == {"u.txt"}
+        assert len(sh(repo, "stash", "list").splitlines()) == 2
+        await pilot.press("1", "left")
+        await settle(pilot, app)
+        await pilot.press("a")
+        await pilot.pause()
+        await pilot.press("enter")
+        await settle(pilot, app, flows=True)
+        assert {c.path for c in read_status(repo).changes} == {"b.txt", "u.txt"}
+        assert len(sh(repo, "stash", "list").splitlines()) == 2  # apply keeps the stash

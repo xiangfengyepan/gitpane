@@ -41,6 +41,37 @@ class ConfirmDialog(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ChoiceDialog(ModalScreen[str | None]):
+    """Pick one of a few options (a button each) or cancel; returns the option's id or None."""
+
+    BINDINGS = ConfirmDialog.BINDINGS
+
+    def __init__(self, title: str, body: str, choices: list[tuple[str, str]]) -> None:
+        super().__init__()
+        self.title_text = title
+        self.body = body
+        self.choices = choices
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dlg"):
+            yield Label(self.title_text, id="dlg-title")
+            yield Label(self.body, id="dlg-body")
+            with Horizontal(id="dlg-buttons"):
+                yield Button("Cancel · esc", id="no", compact=True)
+                for cid, label in self.choices:
+                    yield Button(label, id=f"c-{cid}", classes="choice", compact=True)
+
+    def on_mount(self) -> None:
+        self.query(".choice").first(Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        self.dismiss(bid[2:] if bid.startswith("c-") else None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class InputDialog(ModalScreen[str | None]):
     BINDINGS = [Binding("escape", "cancel", show=False)]
 

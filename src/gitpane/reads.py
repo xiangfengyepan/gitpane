@@ -290,6 +290,12 @@ def read_commit_files(repo: Path, hash: str, parent: str | None) -> list[FileEnt
     return _name_status(out)
 
 
+def read_last_message(repo: Path) -> tuple[str, str]:
+    """HEAD's message as (subject, body); the body may span several lines."""
+    subject, _, body = git(repo, "log", "-1", "--format=%B").strip("\n").partition("\n")
+    return subject.strip(), body.strip("\n")
+
+
 def read_commit_message(repo: Path, hash: str) -> str:
     return git(
         repo,

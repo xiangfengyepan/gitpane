@@ -19,7 +19,7 @@ RowList, DiffView { height: 1fr; scrollbar-color: #3b3e55; scrollbar-background:
 #message { width: auto; color: #6b6b78; padding: 0 1; }
 #message.error { color: #f07178; }
 
-ConfirmDialog, InputDialog { align: center middle; background: #1a1b26 70%; }
+ConfirmDialog, ChoiceDialog, InputDialog { align: center middle; background: #1a1b26 70%; }
 #dlg {
     width: 64; height: auto; max-width: 90%;
     border: round #7aa2f7; background: #1a1b26; padding: 1 2;
@@ -33,4 +33,5 @@ ConfirmDialog.danger #dlg-title { color: #f07178; }
 #dlg-buttons { height: 1; align: right middle; }
 #dlg-buttons Button { margin-left: 2; background: #1a1b26; color: #c0caf5; }
 #dlg-buttons #ok { background: #283457; }
+#commit-msg { height: 1; border: none; background: #16161e; margin: 0 1; }
 #dlg-buttons Button:focus { text-style: bold; color: #9ece6a; }

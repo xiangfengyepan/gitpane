@@ -15,7 +15,7 @@ from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Static
+from textual.widgets import Input, Static
 from textual.worker import get_current_worker
 
 from . import actions as A
@@ -33,13 +33,14 @@ from .reads import (
     read_branches,
     read_commit_files,
     read_commit_message,
+    read_last_message,
     read_log,
     read_stash_files,
     read_stashes,
     read_status,
     read_worktrees,
 )
-from .widgets.dialogs import ConfirmDialog, InputDialog
+from .widgets.dialogs import ChoiceDialog, ConfirmDialog, InputDialog
 from .widgets.panel import Panel
 from .widgets.rowlist import Item, RowList
 from .widgets.view import DiffView, prepare
@@ -59,7 +60,8 @@ LAYOUT_TABS = {"side": "Side by side", "inline": "Inline"}
 HINTS = {
     "Status": "Choose repo: ↑↓ | Tabs: ←→ | Sync: Y | Fetch: f",
     "Branches": "Switch: enter | New branch: n | Delete: d | Tabs: ←→",
-    "Stash": "Pop: p | Drop: d",
+    "Stash": "Pop: p | Apply: a | Drop: d",
+    "commit-msg": "{mode}: enter | Back: esc",
     "changes": "Stage / unstage: space | Commit: c | Commit & push: C | Amend: a | Stash: s | Discard: d | Discard all: D | {mode}: t",
     "graph": "Expand: enter | Checkout: s | Revert: r | Copy hash: c | Open on web: o | {mode}: t",
     "view": "Side by side / Inline: v | Next / prev change: ] [ | Unchanged: z | Whitespace: i | Wrap: w | Vim: e | Back: esc",
@@ -132,13 +134,27 @@ class RepoPanel(Panel):
         Binding("n", "app.new_branch", show=False),
         Binding("d", "app.repo_delete", show=False),
         Binding("p", "app.pop", show=False),
+        Binding("a", "app.apply_stash", show=False),
+    ]
+
+
+COMMIT_MODES = {"commit": "Commit", "push": "Commit & push", "amend": "Amend last commit"}
+
+
+class CommitInput(Input):
+    """The commit message box at the top of [2]; enter does what c, C or a chose."""
+
+    BINDINGS = [
+        Binding("escape,down", "app.focus_changes", show=False),
     ]
 
 
 class ChangesPanel(Panel):
     BINDINGS = [
         Binding("space", "app.stage_toggle", show=False),
-        Binding("c", "app.commit", show=False),
+        Binding("c", "app.commit_box('commit')", show=False),
+        Binding("C", "app.commit_box('push')", show=False),
+        Binding("a", "app.commit_box('amend')", show=False),
         Binding("s", "app.stash", show=False),
         Binding("d", "app.discard", show=False),
         Binding("D", "app.discard_all", show=False),
@@ -195,6 +211,8 @@ class GitpaneApp(App[None]):
         self.tree_mode = False
         self.changes_tree = False
         self.changes_folded: set[str] = set()  # "<group>:<dir>" folders folded in [2]'s tree view
+        self.commit_mode = "commit"  # what enter in the commit box does: commit, push or amend
+        self.amend_from: tuple[str, str] | None = None  # (subject, body) of the commit being amended
         self.tab = "Status"
         self.owner = "changes"  # the list [4] follows
         self.back_to = "changes-list"
@@ -217,6 +235,7 @@ class GitpaneApp(App[None]):
                 with RepoPanel(1, id="repo"):
                     yield RowList(id="repo-list")
                 with ChangesPanel(2, id="changes"):
+                    yield CommitInput(placeholder=self._placeholder(), id="commit-msg", compact=True)
                     yield RowList(id="changes-list")
                 with GraphPanel(3, id="graph"):
                     yield RowList(id="graph-list")
@@ -269,7 +288,9 @@ class GitpaneApp(App[None]):
         focused = self.focused
         fid = focused.id if focused is not None else None
         if isinstance(self.screen, ModalScreen):
-            hint = HINTS["confirm" if isinstance(self.screen, ConfirmDialog) else "modal"]
+            hint = HINTS["confirm" if isinstance(self.screen, (ConfirmDialog, ChoiceDialog)) else "modal"]
+        elif fid == "commit-msg":
+            hint = HINTS["commit-msg"].format(mode=COMMIT_MODES[self.commit_mode])
         elif fid == "repo-list":
             hint = HINTS[self.tab]
         elif fid == "changes-list":
@@ -776,7 +797,8 @@ class GitpaneApp(App[None]):
         return result
 
     # --------------------------------------------------------------- running
-    async def run_actions(self, actions: list[A.Action], done: str) -> None:
+    async def run_actions(self, actions: list[A.Action], done: str) -> bool:
+        """Run git; True if every command succeeded."""
         repo = self.active
         try:
             if any(a.prompts for a in actions):
@@ -785,8 +807,10 @@ class GitpaneApp(App[None]):
             else:
                 await asyncio.to_thread(A.run_quiet, repo, actions)
                 self.say(done)
+            return True
         except GitError as e:
             self.say(e.message, error=True)
+            return False
         finally:
             self.reload()
 
@@ -1040,22 +1064,80 @@ class GitpaneApp(App[None]):
             acts, done = A.stage([data[1]]), f"Staged {data[1].path}"
         self.start(self.run_actions(acts, done))
 
-    def action_commit(self) -> None:
+    # The commit box -------------------------------------------------------------
+    def _placeholder(self) -> str:
+        return f"Message (enter: {COMMIT_MODES[self.commit_mode]})"
+
+    @property
+    def commit_input(self) -> CommitInput:
+        return self.query_one("#commit-msg", CommitInput)
+
+    def action_focus_changes(self) -> None:
+        self.rows("changes").focus()
+
+    def action_commit_box(self, mode: str) -> None:
+        """c, C, a: choose what enter in the commit box does, and go to the box."""
         st = self.status
         if st is None or self.tab == "Stash":
             return
-        n = len([c for c in st.changes if c.staged])
-        if not n:
-            self.say("Nothing staged to commit", error=True)
+        box = self.commit_input
+        if mode == "amend":
+            if st.unborn:
+                self.say("Nothing to amend: there are no commits yet", error=True)
+                return
+            try:
+                self.amend_from = read_last_message(self.active)
+            except GitError as e:
+                self.say(e.message, error=True)
+                return
+            if not box.value.strip():
+                box.value = self.amend_from[0]
+        self.commit_mode = mode
+        box.placeholder = self._placeholder()
+        box.focus()
+        self.update_keys()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "commit-msg":
+            event.stop()
+            self.start(self._commit_from_box(event.value.strip()))
+
+    async def _commit_from_box(self, message: str) -> None:
+        st = self.status
+        if st is None:
             return
+        mode = self.commit_mode
+        staged = len([c for c in st.changes if c.staged])
+        if not message:
+            self.say("Write a commit message first", error=True)
+            return
+        if mode == "amend":
+            subject, body = self.amend_from or ("", "")
+            if st.upstream and not st.ahead and not st.upstream_gone:
+                text = f"The last commit is already on {st.upstream}. Amending rewrites it, so the next push needs --force."
+                if not await self.confirm("Amend a pushed commit?", text, "Amend", danger=True):
+                    return
+            # The box holds one line: unchanged, the whole message is kept; changed, the old body stays under it.
+            acts = A.amend(None) if message == subject else A.amend(message, body)
+            done = f"Amended: {message}"
+        else:
+            if not staged:
+                self.say("Nothing staged to commit", error=True)
+                return
+            try:
+                acts = A.commit_push(message, st) if mode == "push" else A.commit(message)
+            except A.Refused as e:
+                self.say(e.message, error=True)
+                return
+            done = f"Committed{' and pushed' if mode == 'push' else ''}: {message}"
+        if await self.run_actions(acts, done):
+            box = self.commit_input
+            box.value = ""
+            self.commit_mode, self.amend_from = "commit", None
+            box.placeholder = self._placeholder()
+            self.rows("changes").focus()
 
-        async def flow() -> None:
-            msg = await self.ask(f"Commit {n} staged file{'s' if n != 1 else ''}", "Commit message", "Commit")
-            if msg:
-                await self.run_actions(A.commit(msg), f"Committed: {msg}")
-
-        self.start(flow())
-
+    # Stash ---------------------------------------------------------------------
     def action_stash(self) -> None:
         st = self.status
         if st is None or self.tab == "Stash":
@@ -1063,11 +1145,42 @@ class GitpaneApp(App[None]):
         if not st.changes:
             self.say("Nothing to stash")
             return
-        body = f"All {len(st.changes)} changed files, untracked ones included, go into a new stash and the working tree is cleaned."
+        staged = [c for c in st.changes if c.staged]
+        tracked = [c for c in st.changes if c.unstaged != "U"]
+        body = "What goes into the new stash; it is then removed from the working tree."
+        choices = [("all", "All, untracked included · enter"), ("tracked", "Only tracked"), ("staged", "Only staged")]
 
         async def flow() -> None:
-            if await self.confirm("Stash all changes?", body, "Stash"):
+            self.call_after_refresh(self.update_keys)
+            choice = await self.push_screen_wait(ChoiceDialog("Stash changes", body, choices))
+            self.update_keys()
+            if choice == "all":
                 await self.run_actions(A.stash_all(), "Stashed all changes")
+            elif choice == "tracked":
+                if not tracked:
+                    self.say("Only untracked files changed; choose All to stash them", error=True)
+                    return
+                await self.run_actions(A.stash_tracked(), f"Stashed {len(tracked)} tracked files")
+            elif choice == "staged":
+                if not staged:
+                    self.say("Nothing staged to stash", error=True)
+                    return
+                if A.git_version(self.active) < (2, 35):
+                    self.say("Stashing only staged changes needs git 2.35 or newer", error=True)
+                    return
+                await self.run_actions(A.stash_staged(), f"Stashed {len(staged)} staged files")
+
+        self.start(flow())
+
+    def action_apply_stash(self) -> None:
+        s = self.selected_stash() if self.tab == "Stash" else None
+        if s is None:
+            return
+
+        async def flow() -> None:
+            body = f"“{s.message}” is applied to the working tree and stays in the stash list."
+            if await self.confirm(f"Apply {s.ref}?", body, "Apply"):
+                await self.run_actions(A.apply_stash(s.ref), f"Applied {s.ref}")
 
         self.start(flow())
 
