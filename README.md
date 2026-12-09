@@ -11,8 +11,12 @@
 
 - **Every repository at once:** open it in a folder and it lists all the repositories below it,
   with what changed in each.
-- **Diffs side by side or inline,** jumping from change to change.
+- **Diffs like VS Code's:** side by side or inline, with syntax colours, the changed words
+  highlighted, unchanged regions folded, a change map as the scrollbar, a draggable middle
+  line and each side scrolling sideways on its own.
+- **Changes as a list or a tree,** with a commit box: commit, commit & push, or amend.
 - **The history as a graph,** with branches, tags and the files of each commit.
+- **A command palette** (`Ctrl + P`) with every action.
 - **Safe by design:** the diff view is read-only, gitpane only changes files through git
   commands, and anything that changes or throws away work asks first.
 
@@ -62,6 +66,7 @@ The bottom line always shows the keys of the focused panel. Keys that work every
 |---|---|
 | `1`–`4` | focus a panel |
 | `Ctrl + 1`–`4` or `F1`–`F4` | collapse a panel to its title, or bring it back (`F1`–`F4` work in every terminal; Windows Terminal keeps `Ctrl + 1`–`9` for its tabs) |
+| `Ctrl + P` | command palette: type part of an action's name and press `Enter` |
 | `/` | search the focused panel; `/` then `Enter` finds the next match |
 | `:` | run a one-line command in the repository; its output shows in [4] and `Esc` goes back (the last command is filled in; no terminal, so it stops after 2 minutes) |
 | `R` | refresh: read everything from git again, e.g. after editing `.git/info/exclude` |
