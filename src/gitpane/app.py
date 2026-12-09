@@ -60,8 +60,8 @@ TABS = ["Status", "Branches", "Stash"]
 LAYOUT_TABS = {"side": "Side by side", "inline": "Inline"}
 
 HINTS = {
-    "Status": "Choose repo: ↑↓ | Tabs: ←→ | Sync: Y | Fetch: f",
-    "Branches": "Switch: enter | New branch: n | Delete: d | Tabs: ←→",
+    "Status": "Choose repo: ↑↓ | Sync: Y | Fetch: f",
+    "Branches": "Switch: enter | New branch: n | Delete: d",
     "Stash": "Pop: p | Apply: a | Drop: d",
     "commit-msg": "{mode}: enter | Back: esc",
     "changes": "Stage / unstage: space | Commit: c | Commit & push: C | Amend: a | Stash: s | Discard: d | Discard all: D | {mode}: t",
