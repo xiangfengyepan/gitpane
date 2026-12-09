@@ -65,7 +65,7 @@ The bottom line always shows the keys of the focused panel. Keys that work every
 | Key | What it does |
 |---|---|
 | `1`–`4` | focus a panel |
-| `Ctrl + 1`–`4` or `F1`–`F4` | collapse a panel to its title, or bring it back (`F1`–`F4` work in every terminal; Windows Terminal keeps `Ctrl + 1`–`9` for its tabs) |
+| `Alt + 1`–`4` or `F1`–`F4` | collapse a panel to its title, or bring it back (`Ctrl + 1`–`4` too, in the few terminals that send it) |
 | `Ctrl + P` | command palette: type part of an action's name and press `Enter` |
 | `/` | search the focused panel; `/` then `Enter` finds the next match |
 | `:` | run a one-line command in the repository; its output shows in [4] and `Esc` goes back (the last command is filled in; no terminal, so it stops after 2 minutes) |

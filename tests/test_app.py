@@ -615,6 +615,8 @@ async def test_confirm_dialog_arrows_then_enter(repos):
 
 
 async def test_ctrl_or_f_number_collapses_panel(repos):
+    from textual._xterm_parser import XTermParser
+
     app = GitpaneApp(list(repos))
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, app)
@@ -624,6 +626,14 @@ async def test_ctrl_or_f_number_collapses_panel(repos):
         await pilot.press("f2")
         await pilot.pause()
         assert app.query_one("#changes").outer_size.height > 2
+        # Alt+3 as a terminal really sends it: esc then 3.
+        keys = [e.key for e in XTermParser().feed("\x1b3")]
+        await pilot.press(*keys)
+        await pilot.pause()
+        assert app.query_one("#graph").outer_size.height == 2
+        await pilot.press("alt+3")
+        await pilot.pause()
+        assert app.query_one("#graph").outer_size.height > 2
         await pilot.press("4", "f4")
         await pilot.pause()
         assert not app.query_one("#view").display

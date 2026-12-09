@@ -55,6 +55,7 @@ EDGE_PANELS = {"v": ("repo", "changes", "graph", "view"), "h1": ("repo", "change
 COLLAPSED_HEIGHT = 2  # a collapsed panel keeps its top border (with the title) and bottom border
 MESSAGE_SECONDS = {False: 5.0, True: 10.0}  # how long a message / an error stays on the bottom line
 PANEL_IDS = {1: "repo", 2: "changes", 3: "graph", 4: "view"}
+ALT_DIGIT = {1: "inverted_exclamation_mark", 2: "trade_mark_sign", 3: "pound_sign", 4: "cent_sign"}
 LOAD_MORE_MARGIN = 20
 TABS = ["Status", "Branches", "Stash"]
 LAYOUT_TABS = {"side": "Side by side", "inline": "Inline"}
@@ -185,8 +186,9 @@ class GitpaneApp(App[None]):
         Binding("2", "focus_panel(2)", show=False),
         Binding("3", "focus_panel(3)", show=False),
         Binding("4", "focus_panel(4)", show=False),
-        # Few terminals send ctrl+digit (Windows Terminal keeps it for its tabs): f1-f4 always work.
-        *(Binding(f"ctrl+{n},f{n}", f"collapse_panel({n})", show=False) for n in range(1, 5)),
+        # Few terminals send ctrl+digit; f1-f4 always work. Alt+digit arrives as esc + digit, which
+        # Textual reads as the character macOS's Option+digit types (¡ ™ £ ¢), so both names are bound.
+        *(Binding(f"alt+{n},{ALT_DIGIT[n]},ctrl+{n},f{n}", f"collapse_panel({n})", show=False) for n in range(1, 5)),
         Binding("q", "quit_panel", show=False),
         Binding("slash", "search", show=False),
         Binding("colon", "command", show=False),
