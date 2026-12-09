@@ -6,7 +6,7 @@ import asyncio
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 from rich.style import Style
 from rich.text import Text
@@ -60,7 +60,7 @@ HINTS = {
     "Status": "Choose repo: ↑↓ | Tabs: ←→ | Sync: Y | Fetch: f",
     "Branches": "Switch: enter | New branch: n | Delete: d | Tabs: ←→",
     "Stash": "Pop: p | Drop: d",
-    "changes": "Stage / unstage: space | Commit: c | Stash: s | Discard: d | Discard all: D",
+    "changes": "Stage / unstage: space | Commit: c | Commit & push: C | Amend: a | Stash: s | Discard: d | Discard all: D | {mode}: t",
     "graph": "Expand: enter | Checkout: s | Revert: r | Copy hash: c | Open on web: o | {mode}: t",
     "view": "Side by side / Inline: v | Next / prev change: ] [ | Unchanged: z | Whitespace: i | Wrap: w | Vim: e | Back: esc",
     "modal": "Confirm: enter | Cancel: esc",
@@ -88,9 +88,38 @@ def _lanes(line: GraphLine) -> Text:
     return t
 
 
-def _tree_key(path: str) -> list[tuple[bool, str]]:
-    parts = path.split("/")
-    return [(i == len(parts) - 1, part) for i, part in enumerate(parts)]
+def tree_rows(paths: list[str], folded: Callable[[str], bool]) -> list[tuple[str, int, str, str]]:
+    """("dir" | "file", depth, path, label) for each row of a file tree, folders first.
+    A folder whose only content is one folder shares its row (VS Code's compact folders:
+    `src/gitpane`); the rows inside a folded folder are left out."""
+    root: dict[str, Any] = {}
+    for p in paths:
+        node = root
+        *dirs, name = p.split("/")
+        for d in dirs:
+            node = node.setdefault(d + "/", {})  # the "/" keeps a folder apart from a file of the same name
+        node[name] = None
+    out: list[tuple[str, int, str, str]] = []
+
+    def walk(node: dict[str, Any], depth: int, prefix: str) -> None:
+        for key in sorted(k for k in node if k.endswith("/")):
+            child, label = node[key], key[:-1]
+            while len(child) == 1 and next(iter(child)).endswith("/"):
+                (only, child), = child.items()
+                label += "/" + only[:-1]
+            path = prefix + label
+            out.append(("dir", depth, path, label))
+            if not folded(path):
+                walk(child, depth + 1, path + "/")
+        for key in sorted(k for k in node if not k.endswith("/")):
+            out.append(("file", depth, prefix + key, key))
+
+    walk(root, 0, "")
+    return out
+
+
+def _dir_left(depth: int, label: str, folded: bool) -> Text:
+    return Text("  " * depth) + Text(f"{'▸' if folded else '▾'} {label}", style=Style(color=theme.BLUE))
 
 
 class RepoPanel(Panel):
@@ -113,6 +142,8 @@ class ChangesPanel(Panel):
         Binding("s", "app.stash", show=False),
         Binding("d", "app.discard", show=False),
         Binding("D", "app.discard_all", show=False),
+        Binding("t", "app.toggle_changes_tree", show=False),
+        Binding("enter", "app.fold_change_dir", show=False),
     ]
 
 
@@ -162,6 +193,8 @@ class GitpaneApp(App[None]):
         self.folded: set[str] = set()  # "<hash>:<dir>" folders folded in the graph's tree view
         self.commit_files: dict[str, list[FileEntry]] = {}
         self.tree_mode = False
+        self.changes_tree = False
+        self.changes_folded: set[str] = set()  # "<group>:<dir>" folders folded in [2]'s tree view
         self.tab = "Status"
         self.owner = "changes"  # the list [4] follows
         self.back_to = "changes-list"
@@ -225,7 +258,8 @@ class GitpaneApp(App[None]):
     def update_titles(self) -> None:
         self.query_one("#repo", Panel).set_title(TABS, self.tab)
         stash = self.selected_stash() if self.tab == "Stash" else None
-        self.query_one("#changes", Panel).set_title(["Changes"], "Changes", stash.ref if stash else "")
+        mode = "tree" if self.changes_tree else "list"
+        self.query_one("#changes", Panel).set_title(["Changes"], "Changes", f"{mode} ─ {stash.ref}" if stash else mode)
         self.query_one("#graph", Panel).set_title(["Graph"], "Graph", "tree" if self.tree_mode else "list")
         view = self.view
         layout = view.layout_mode or ("side" if self.size.width >= 120 else "inline")
@@ -239,7 +273,7 @@ class GitpaneApp(App[None]):
         elif fid == "repo-list":
             hint = HINTS[self.tab]
         elif fid == "changes-list":
-            hint = HINTS["changes"]
+            hint = HINTS["changes"].format(mode="List view" if self.changes_tree else "Tree view")
         elif fid == "graph-list":
             hint = HINTS["graph"].format(mode="List view" if self.tree_mode else "Tree view")
         elif fid == "diff":
@@ -417,6 +451,25 @@ class GitpaneApp(App[None]):
             left.append(f" ← {orig}", style=Style(color=theme.GRAY))
         return Item(id, left, _letter(code), data)
 
+    def _file_rows(self, group: str, files: list[tuple[str, str | None, str | None, Any]]) -> list[Item]:
+        """The rows of one group of [2] (S, U or a stash): a flat list, or a tree in tree view.
+        Each file is (path, original path of a rename, status letter, row data)."""
+        if not self.changes_tree:
+            return [self._file_item(f"{group}:{p}", p, orig, code, data) for p, orig, code, data in files]
+        by_path = {f[0]: f for f in files}
+        items: list[Item] = []
+        for kind, depth, path, label in tree_rows(list(by_path), lambda d: f"{group}:{d}" in self.changes_folded):
+            if kind == "dir":
+                left = _dir_left(depth, label, f"{group}:{path}" in self.changes_folded)
+                items.append(Item(f"d{group}:{path}", left, Text(), ("dir", group, path)))
+                continue
+            _, orig, code, data = by_path[path]
+            left = Text("  " * depth + label)
+            if orig:
+                left.append(f" ← {orig}", style=Style(color=theme.GRAY))
+            items.append(Item(f"{group}:{path}", left, _letter(code), data))
+        return items
+
     def rebuild_changes(self) -> None:
         rl = self.rows("changes")
         name = self.name_of(self.active)
@@ -429,8 +482,8 @@ class GitpaneApp(App[None]):
                 rl.set_items([], empty=f"No stashes in {name}.")
                 return
             items.append(Item("hdr:stash", Text(f"Stash · {stash.message}", style=header), Text(), None, False))
-            for f in self.files_of_stash(stash):
-                items.append(self._file_item(f"st:{stash.ref}:{f.path}", f.path, f.orig, f.code, ("stash", stash, f)))
+            files = self.files_of_stash(stash)
+            items += self._file_rows(f"st:{stash.ref}", [(f.path, f.orig, f.code, ("stash", stash, f)) for f in files])
             rl.set_items(items)
             return
         st = self.status
@@ -439,10 +492,10 @@ class GitpaneApp(App[None]):
         unstaged = [c for c in changes if c.unstaged]
         if staged:
             items.append(Item("hdr:S", Text("Staged Changes", style=header), Text(str(len(staged)), style=gray), ("group", "S")))
-            items += [self._file_item(f"S:{c.path}", c.path, c.orig, c.staged, ("S", c)) for c in staged]
+            items += self._file_rows("S", [(c.path, c.orig, c.staged, ("S", c)) for c in staged])
         if unstaged:
             items.append(Item("hdr:U", Text("Changes", style=header), Text(str(len(unstaged)), style=gray), ("group", "U")))
-            items += [self._file_item(f"U:{c.path}", c.path, None, c.unstaged, ("U", c)) for c in unstaged]
+            items += self._file_rows("U", [(c.path, None, c.unstaged, ("U", c)) for c in unstaged])
         keep = None
         cur = rl.current
         if cur is None or cur.id.startswith("st:") or cur.id == "hdr:stash":
@@ -480,23 +533,15 @@ class GitpaneApp(App[None]):
                     left = _lanes(after) + Text(pad + "   ") + Text.assemble(name, " ", (folder, gray))
                     items.append(Item(f"f:{c.hash}:{f.path}", left, _letter(f.code), ("file", c, f)))
                 continue
-            seen: set[str] = set()
-            for f in sorted(files, key=lambda f: _tree_key(f.path)):
-                parts = f.path.split("/")
-                hidden = False  # inside a folded folder
-                for depth in range(len(parts) - 1):
-                    d = "/".join(parts[: depth + 1])
-                    folded = f"{c.hash}:{d}" in self.folded
-                    if d not in seen and not hidden:
-                        left = _lanes(after) + Text(pad + "   " + "  " * depth)
-                        left.append(f"{'▸' if folded else '▾'} {parts[depth]}", style=Style(color=theme.BLUE))
-                        items.append(Item(f"d:{c.hash}:{d}", left, Text(), ("dir", c, d)))
-                    seen.add(d)
-                    hidden = hidden or folded
-                if hidden:
-                    continue
-                left = _lanes(after) + Text(pad + "   " + "  " * (len(parts) - 1) + parts[-1])
-                items.append(Item(f"f:{c.hash}:{f.path}", left, _letter(f.code), ("file", c, f)))
+            by_path = {f.path: f for f in files}
+            for kind, depth, path, label in tree_rows(list(by_path), lambda d: f"{c.hash}:{d}" in self.folded):
+                lead = _lanes(after) + Text(pad + "   ")
+                if kind == "dir":
+                    left = lead + _dir_left(depth, label, f"{c.hash}:{path}" in self.folded)
+                    items.append(Item(f"d:{c.hash}:{path}", left, Text(), ("dir", c, path)))
+                else:
+                    f = by_path[path]
+                    items.append(Item(f"f:{c.hash}:{path}", lead + Text("  " * depth + label), _letter(f.code), ("file", c, f)))
         rl.set_items(items, empty="No commits yet.")
 
     # -------------------------------------------------------------- selection
@@ -539,6 +584,7 @@ class GitpaneApp(App[None]):
         self.branches, self.stashes, self.stash_files = [], [], {}
         self.expanded.clear()
         self.folded.clear()
+        self.changes_folded.clear()
         self.commit_files.clear()
         self._layout_graph([])
         self.graph_more = False
@@ -553,6 +599,8 @@ class GitpaneApp(App[None]):
         data = event.item.data
         if event.rowlist.id == "graph-list" and isinstance(data, tuple) and data[0] in ("commit", "dir"):
             self.action_expand()
+        elif event.rowlist.id == "changes-list" and isinstance(data, tuple) and data[0] == "dir":
+            self.action_fold_change_dir()
 
     def on_row_list_scrolled(self, event: RowList.Scrolled) -> None:
         rl = event.rowlist
@@ -972,7 +1020,17 @@ class GitpaneApp(App[None]):
             return
         staged = [c for c in st.changes if c.staged]
         unstaged = [c for c in st.changes if c.unstaged]
-        if data == ("group", "S"):
+        if data[0] == "dir":
+            group, path = data[1], data[2]
+            if group not in ("S", "U"):
+                self.say("Stash files can't be staged; pop the stash first")
+                return
+            inside = self._dir_changes(group, path)
+            if group == "S":
+                acts, done = A.unstage(inside, st.unborn), f"Unstaged {len(inside)} files in {path}"
+            else:
+                acts, done = A.stage(inside), f"Staged {len(inside)} files in {path}"
+        elif data == ("group", "S"):
             acts, done = A.unstage_all(st.unborn), f"Unstaged {len(staged)} files"
         elif data == ("group", "U"):
             acts, done = A.stage_all(), f"Staged {len(unstaged)} files"
@@ -1013,8 +1071,48 @@ class GitpaneApp(App[None]):
 
         self.start(flow())
 
+    def _dir_changes(self, group: str, path: str) -> list[FileChange]:
+        st = self.status
+        if st is None:
+            return []
+        return [c for c in st.changes if (c.staged if group == "S" else c.unstaged) and c.path.startswith(path + "/")]
+
+    def action_toggle_changes_tree(self) -> None:
+        self.changes_tree = not self.changes_tree
+        self.rebuild_changes()
+        self.update_titles()
+        self.update_keys()
+
+    def action_fold_change_dir(self) -> None:
+        data = self._change_data()
+        if data and data[0] == "dir":
+            self.changes_folded ^= {f"{data[1]}:{data[2]}"}
+            self.rebuild_changes()
+
+    def _discard_dir(self, group: str, path: str) -> None:
+        inside = self._dir_changes(group, path)
+        if group not in ("S", "U") or not inside:
+            return
+        staged = group == "S"
+        nested = [c.path for c in inside if c.unstaged == "U" and c.path.endswith("/")]
+        if nested:
+            self.say(f"{nested[0]} is another git repository; gitpane does not delete it", error=True)
+            return
+        acts = [a for c in inside for a in A.discard(c, staged)]
+        what = "All changes, staged and not," if staged else "The unstaged changes"
+        body = f"{what} to the {len(inside)} files in {path} are thrown away. New and untracked files there are deleted."
+
+        async def flow() -> None:
+            if await self.confirm(f"Discard changes in {path}?", body, "Discard", danger=True):
+                await self.run_actions(acts, f"Discarded {len(inside)} files in {path}")
+
+        self.start(flow())
+
     def action_discard(self) -> None:
         data = self._change_data()
+        if data is not None and data[0] == "dir":
+            self._discard_dir(data[1], data[2])
+            return
         if data is None or data[0] not in ("S", "U"):
             if data is not None and data[0] == "group":
                 self.say("Pick a file to discard (D discards all)")
